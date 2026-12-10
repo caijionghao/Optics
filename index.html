@@ -3,10 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0a1120">
+  <meta name="theme-color" content="#ffffff">
   <title>Optics Workbench</title>
   <link rel="icon" href="mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
+  <script type="module" src="theme.mjs"></script>
   <script type="module" src="app.mjs"></script>
 </head>
 <body>
@@ -16,6 +17,10 @@
       <span>Optics <b>Workbench</b></span>
     </div>
     <div class="project-actions">
+      <div class="theme-switch" role="group" aria-label="Color theme">
+        <button type="button" data-color-theme="normal" aria-label="Normal theme" aria-pressed="true" title="Normal theme"></button>
+        <button type="button" data-color-theme="night" aria-label="Night theme" aria-pressed="false" title="Night theme"></button>
+      </div>
       <button class="button quiet" id="open-project"></button>
       <button class="button quiet" id="save-project"></button>
       <input type="file" id="project-file" accept=".json,application/json" hidden>

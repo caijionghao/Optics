@@ -49,3 +49,9 @@ Open the root route through the environment's preview. From another Cloud termin
 - The example bench returns a 99.704 µm Gaussian waist at z = 297.288 mm. Its point-source ray trace produces a best focus at z = 335.068 mm and NA ≈ 0.11133. The two modes have different source definitions.
 - Verified all 14 automated physics cases. Headless Chromium exercised the live app in both modes, including elliptical source fields, wavelength/frequency conversion, two fits, zoom, drag without accumulated displacement, asphere and boundary edits, add/delete, JSON export/import, and mobile overflow. Module syntax checks and the HTTP root request also passed.
 - Next work begins with STEP face selection and material mapping, followed by 3D pupils, tilt/decenter, glass dispersion, and external prescription benchmarks. See the CAD backlog above for references.
+
+## 2026-12-10 · Windows desktop package and themes
+
+- The toolbar has **Normal** (white, default) and **Night** (the dark palette). Both theme the SVG plot and controls. The web app stores the preference in browser storage, while the desktop build stores it in the user's Windows application settings.
+- `scripts/build-windows.sh` cross-builds the single-file x64 Windows GUI executable in `dist/`. The executable embeds the browser app, serves it on an ephemeral loopback port, and opens it in a WebView2 window. Go module versions and checksums are pinned in `go.mod` and `go.sum`. See the README for the download and WebView2 requirement.
+- Verified all 14 physics tests, the Go test for embedded assets and saved themes, module checksums, and the executable format and SHA-256. Chromium passed both themes, theme persistence, both simulation modes, fitting, drag and zoom, and project round-trip in both the static browser app and the embedded desktop server. The Windows window itself still needs a launch check on Windows.

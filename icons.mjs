@@ -1,4 +1,6 @@
 const paths = {
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
+  moon: '<path d="M20.5 15.6A9 9 0 0 1 8.4 3.5a9 9 0 1 0 12.1 12.1Z"/>',
   open: '<path d="M3 19h15l3-9H8l-3 9H3V5h6l2 2h7v3"/>',
   save: '<path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/>',
   wave: '<path d="M2 12h3l3-7 4 14 4-14 3 7h3"/>',

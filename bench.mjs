@@ -2,15 +2,15 @@ import { surfaceSag } from './physics.mjs';
 
 const svgNS = 'http://www.w3.org/2000/svg';
 const colors = {
-  grid: '#20304b',
-  axis: '#516481',
-  muted: '#8fa4bf',
-  cyan: '#54e6e2',
-  mint: '#71aef9',
-  violet: '#ae92ff',
-  glass: '#8ed6fa',
-  teal: '#6ccaba',
-  amber: '#edb877',
+  grid: 'var(--bench-grid)',
+  axis: 'var(--bench-axis)',
+  muted: 'var(--bench-muted)',
+  cyan: 'var(--bench-cyan)',
+  mint: 'var(--bench-mint)',
+  violet: 'var(--bench-violet)',
+  glass: 'var(--bench-glass)',
+  teal: 'var(--bench-teal)',
+  amber: 'var(--bench-amber)',
 };
 const opticNames = {
   thinLens: 'Thin lens',
@@ -205,14 +205,14 @@ function focusMarkup(system, mode, output, scales) {
     const labelY = bottom - (previousX !== null && Math.abs(cx - previousX) < 88 ? 24 : 9);
     const text = `${marker.virtual ? 'Virtual ' : ''}${marker.text}`;
     return `<g>${line(cx, top, cx, bottom, `stroke="${color}" opacity=".62" stroke-dasharray="4 4"`)}
-      <circle cx="${cx}" cy="${cy}" r="4.3" fill="#121d31" stroke="${color}" stroke-width="1.5"/>
+      <circle cx="${cx}" cy="${cy}" r="4.3" fill="var(--bench-focus-bg)" stroke="${color}" stroke-width="1.5"/>
       <text class="bench-annotation" x="${clamp(cx, left + 50, right - 50)}" y="${labelY}" fill="${color}" text-anchor="middle">${text}</text>
       <title>${text} at ${formatTick(marker.z, .01)} mm</title></g>`;
   }).join('');
 }
 
 function opticShape(element, cx, cy, halfHeight, selected, pxPerMm, physicalScale) {
-  const edge = selected ? '#bcf4ff' : colors.glass;
+  const edge = selected ? 'var(--bench-glass-selected)' : colors.glass;
   const aperture = finite(element.diameter) ? Math.max(.001, element.diameter / 2) : 12.5;
   const sagScale = physicalScale ? pxPerMm : clamp(pxPerMm, 1.1, 3.7);
 
@@ -232,7 +232,7 @@ function opticShape(element, cx, cy, halfHeight, selected, pxPerMm, physicalScal
       return line(cx, cy - halfHeight, cx, cy + halfHeight, `stroke="${colors.teal}" stroke-width="1.6" stroke-dasharray="4 4"`);
     case 'mirror': {
       const path = pathThrough(surface(1, 0, 4));
-      return `<path d="${path}" fill="none" stroke="#7186a8" stroke-width="5"/><path d="${path}" fill="none" stroke="${edge}" stroke-width="1.25"/>`;
+      return `<path d="${path}" fill="none" stroke="var(--bench-mirror)" stroke-width="5"/><path d="${path}" fill="none" stroke="${edge}" stroke-width="1.25"/>`;
     }
     case 'thinLens': {
       const path = pathThrough([[cx, cy - halfHeight], [cx, cy + halfHeight]]);
@@ -245,7 +245,7 @@ function opticShape(element, cx, cy, halfHeight, selected, pxPerMm, physicalScal
       const front = surface(1, frontOffset, 3);
       const back = surface(2, frontOffset + visualWidth, -3);
       const path = pathThrough([...front, ...back.reverse()]);
-      return `<path d="${path}Z" fill="${selected ? '#397b99' : '#1f4b65'}" fill-opacity="${selected ? '.70' : '.63'}" stroke="${edge}" stroke-width="${selected ? 1.5 : 1.15}"/>`;
+      return `<path d="${path}Z" fill="${selected ? 'var(--bench-glass-fill-selected)' : 'var(--bench-glass-fill)'}" fill-opacity="${selected ? '.70' : '.63'}" stroke="${edge}" stroke-width="${selected ? 1.5 : 1.15}"/>`;
     }
   }
 }
@@ -292,8 +292,8 @@ function opticsMarkup(elements, selectedId, view, scales, mode) {
     const hitWidth = physicalScale ? Math.max(30, (element.thickness ?? 0) * pxPerMm + 30) : 30;
     const hitHalfHeight = clamp(extent + 4, 12, Math.max(Math.abs(top - cy), Math.abs(bottom - cy)));
     const title = `${name} at ${formatTick(element.z, .01)} mm`;
-    const annotation = drawLabels.has(element.id) ? `<text class="bench-annotation" x="${cx}" y="${top + 17}" text-anchor="middle" fill="${selected ? '#d2f5ff' : colors.muted}">${escapeText(name)}</text>` : '';
-    const guide = selected ? line(cx, top + 23, cx, bottom, 'stroke="#64b4d6" opacity=".35" stroke-dasharray="3 5"') : '';
+    const annotation = drawLabels.has(element.id) ? `<text class="bench-annotation" x="${cx}" y="${top + 17}" text-anchor="middle" fill="${selected ? 'var(--bench-annotation-selected)' : colors.muted}">${escapeText(name)}</text>` : '';
+    const guide = selected ? line(cx, top + 23, cx, bottom, 'stroke="var(--bench-guide)" opacity=".35" stroke-dasharray="3 5"') : '';
     return `<g class="bench-optic" tabindex="0" role="button" aria-label="${escapeText(title)}" aria-pressed="${selected}" data-optic-id="${escapeText(element.id)}">
       <title>${escapeText(title)}</title>
       ${guide}${opticShape(element, cx, cy, extent, selected, pxPerMm, physicalScale)}
@@ -346,9 +346,9 @@ export function createBench(container, { onSelect, onMove, onMoveEnd } = {}) {
     svg.innerHTML = `<defs><clipPath id="${clipId}"><rect x="${left}" y="${top}" width="${right - left}" height="${bottom - top}"/></clipPath></defs>
       <style>
         .bench-axis-label { font: 10px ui-monospace, monospace; fill: ${colors.muted}; }
-        .bench-annotation { font: 600 10.5px system-ui, sans-serif; paint-order: stroke; stroke: #0b1425; stroke-width: 4px; stroke-linejoin: round; }
+        .bench-annotation { font: 600 10.5px system-ui, sans-serif; paint-order: stroke; stroke: var(--bench-bg); stroke-width: 4px; stroke-linejoin: round; }
         .bench-optic { cursor: ew-resize; outline: none; }
-        .bench-optic:hover .bench-hit, .bench-optic:focus-visible .bench-hit { fill: #8ed6fa14; stroke: #8ed6fa75; }
+        .bench-optic:hover .bench-hit, .bench-optic:focus-visible .bench-hit { fill: var(--bench-hit); stroke: var(--bench-hit-edge); }
       </style>
       <rect x="${left}" y="${top}" width="${right - left}" height="${bottom - top}" fill="none" stroke="${colors.grid}"/>
       <g clip-path="url(#${clipId})">
