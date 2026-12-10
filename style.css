@@ -172,7 +172,7 @@
 }
 
 * { box-sizing: border-box; }
-body { margin: 0; min-width: 310px; }
+body { margin: 0; }
 button, input, select { font: inherit; }
 button { cursor: pointer; color: inherit; }
 button:disabled, input:disabled { opacity: .48; cursor: default; }
@@ -351,4 +351,14 @@ dialog .panel-header { border-bottom: 1px solid var(--line); }
 @media (max-width: 350px) {
   .project-actions button { min-width: 27px; padding-inline: 5px; }
   .theme-switch { margin-right: 0; }
+}
+@media (max-width: 310px) {
+  .topbar { padding-inline: 8px; }
+  .brand { font-size: 13px; }
+  .workspace { padding-inline: 8px; }
+  .panel-header { padding-inline: 10px; }
+}
+@media (max-height: 700px) {
+  .workspace-header { min-height: 78px; }
+  .bench-plot { height: clamp(210px, 42vh, 316px); }
 }

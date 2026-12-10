@@ -55,3 +55,9 @@ Open the root route through the environment's preview. From another Cloud termin
 - The toolbar has **Normal** (white, default) and **Night** (the dark palette). Both theme the SVG plot and controls. The web app stores the preference in browser storage, while the desktop build stores it in the user's Windows application settings.
 - `scripts/build-windows.sh` cross-builds the single-file x64 Windows GUI executable in `dist/`. The executable embeds the browser app, serves it on an ephemeral loopback port, and opens it in a WebView2 window. Go module versions and checksums are pinned in `go.mod` and `go.sum`. See the README for the download and WebView2 requirement.
 - Verified all 14 physics tests, the Go test for embedded assets and saved themes, module checksums, and the executable format and SHA-256. Chromium passed both themes, theme persistence, both simulation modes, fitting, drag and zoom, and project round-trip in both the static browser app and the embedded desktop server. The Windows window itself still needs a launch check on Windows.
+
+## 2026-12-10 · Display sizing and DPI
+
+- The Windows build uses the work area of the monitor under the pointer for initial placement. Per-monitor DPI awareness allows WebView2 to render at the monitor's scale. When DPI changes, the native window applies Windows' suggested bounds, constraining a restored window to the destination work area.
+- Short windows use a more compact plot, and narrow windows reflow without scaling the entire page. The README documents loopback HTTP setup in Windows PowerShell.
+- Go bounds tests, Windows-targeted vet, the x64 build and checksum, and all 14 optics tests passed. Chromium exercised both simulator modes at five viewport sizes using scale factors from 100% to 300%. The native display changes still need a Windows launch and multi-monitor check.

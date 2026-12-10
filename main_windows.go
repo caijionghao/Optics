@@ -19,6 +19,7 @@ const title = "Optics Workbench"
 
 func main() {
 	runtime.LockOSThread()
+	enableDisplayScaling()
 	if err := run(); err != nil {
 		message, _ := windows.UTF16PtrFromString(err.Error())
 		caption, _ := windows.UTF16PtrFromString(title)
@@ -56,17 +57,21 @@ func run() error {
 	go server.Serve(listener)
 	defer server.Close()
 
+	bounds := cursorWorkArea().initialWindow()
 	window := webview.NewWithOptions(webview.WebViewOptions{
 		DataPath:  filepath.Join(config, "WebView2"),
 		AutoFocus: true,
 		WindowOptions: webview.WindowOptions{
-			Title: title, Width: 1400, Height: 940, Center: true,
+			Title: title, Width: uint(bounds.width()), Height: uint(bounds.height()),
 		},
 	})
 	if window == nil {
 		return fmt.Errorf("could not open the WebView2 application window")
 	}
 	defer window.Destroy()
+	hwnd := uintptr(window.Window())
+	followMonitorDPI(hwnd)
+	positionWindow(hwnd, bounds)
 	window.Navigate("http://" + host + "/")
 	window.Run()
 	return nil

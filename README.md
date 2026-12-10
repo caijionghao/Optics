@@ -12,7 +12,13 @@ The executable embeds the simulator and needs no Python or Node.js on Windows. T
 
 ## Browser version
 
-From the repository folder, run `python3 -m http.server 3000 --bind 127.0.0.1` and open [http://localhost:3000](http://localhost:3000).
+Install Python 3, then clone the repository or extract its ZIP. Open a terminal in the folder containing `index.html`. In Windows PowerShell, run:
+
+```powershell
+py -3 -m http.server 3000 --bind 127.0.0.1
+```
+
+On macOS or Linux, use `python3` in place of `py -3`. Keep the terminal open and go to [http://localhost:3000](http://localhost:3000) in your browser. Press Ctrl+C in the terminal to stop the server.
 
 An example bench opens automatically. Drag an optic to change its position, switch between Gaussian beam and ray tracing, or use **Fit** to target a waist, focus, or numerical aperture. Use **Export project** to keep a prescription as JSON.
 
