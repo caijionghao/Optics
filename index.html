@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0a1120">
+  <title>Optics Workbench</title>
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.mjs"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="mark.svg" alt="" width="34" height="34">
+      <span>Optics <b>Workbench</b></span>
+    </div>
+    <div class="project-actions">
+      <button class="button quiet" id="open-project"></button>
+      <button class="button quiet" id="save-project"></button>
+      <input type="file" id="project-file" accept=".json,application/json" hidden>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <div class="workspace-header">
+      <div>
+        <h1>Optical bench</h1>
+        <p>Design, trace, and optimize your optical system.</p>
+      </div>
+      <div class="mode-switch" role="group" aria-label="Simulation mode">
+        <button id="mode-gaussian" aria-pressed="true"></button>
+        <button id="mode-ray" aria-pressed="false"></button>
+      </div>
+    </div>
+
+    <div class="workspace-grid">
+      <div class="main-column">
+        <section class="panel chart-panel" aria-labelledby="chart-title">
+          <div class="panel-header chart-header">
+            <div class="section-title"><span class="section-icon" id="chart-icon"></span><h2 id="chart-title">Beam propagation</h2></div>
+            <div class="legend" id="legend"></div>
+          </div>
+          <div class="bench-plot" id="bench"></div>
+          <div class="chart-toolbar">
+            <span class="chart-hint" id="chart-hint"></span>
+            <div class="zoom-tools" aria-label="Plot view">
+              <button class="icon-button" id="zoom-out" title="Zoom out" aria-label="Zoom out"></button>
+              <button class="icon-button" id="zoom-in" title="Zoom in" aria-label="Zoom in"></button>
+              <button class="icon-button" id="zoom-reset" title="Fit view" aria-label="Fit view"></button>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel results-panel" aria-labelledby="results-title">
+          <div class="panel-header">
+            <div class="section-title"><span class="section-icon" id="results-icon"></span><h2 id="results-title">Beam output</h2></div>
+            <span class="results-context" id="results-context"></span>
+          </div>
+          <div id="results" class="results"></div>
+          <ul id="warnings" class="warnings" hidden></ul>
+        </section>
+
+        <section class="panel optics-panel" aria-labelledby="optics-title">
+          <div class="panel-header">
+            <div class="section-title"><span class="section-icon" id="optics-icon"></span><h2 id="optics-title">Optical elements</h2><span id="optic-count" class="count"></span></div>
+            <button class="button primary compact" id="add-optic"></button>
+          </div>
+          <div id="optic-list" class="optic-list"></div>
+        </section>
+      </div>
+
+      <aside class="inspector">
+        <section class="panel inspector-panel" aria-labelledby="inspector-title">
+          <div class="panel-header">
+            <div class="section-title"><span class="section-icon" id="inspector-icon"></span><h2 id="inspector-title">Inspector</h2></div>
+          </div>
+          <div class="inspector-tabs" role="group" aria-label="Inspector view">
+            <button id="tab-source" aria-pressed="true"></button>
+            <button id="tab-element" aria-pressed="false"></button>
+            <button id="tab-fit" aria-pressed="false"></button>
+          </div>
+          <div id="inspector-content" class="inspector-content"></div>
+        </section>
+        <section class="panel medium-panel" aria-labelledby="medium-title">
+          <div class="panel-header">
+            <div class="section-title"><span class="section-icon" id="medium-icon"></span><h2 id="medium-title">Environment</h2></div>
+          </div>
+          <div id="medium-content" class="inspector-content"></div>
+        </section>
+      </aside>
+    </div>
+    <footer><span>Optics Workbench</span><span id="footer-model">Paraxial Gaussian model</span></footer>
+  </main>
+
+  <dialog id="optic-catalog" aria-labelledby="catalog-title">
+    <div class="panel-header">
+      <div class="section-title"><span class="section-icon" id="catalog-icon"></span><h2 id="catalog-title">Add optical element</h2></div>
+      <button id="close-catalog" class="icon-button" aria-label="Close" title="Close"></button>
+    </div>
+    <div id="catalog-items" class="catalog-items"></div>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
