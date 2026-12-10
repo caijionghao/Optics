@@ -1,3 +1,5 @@
+import { axisPrescription, materialIndex } from './prescription.mjs';
+
 // Distances are in millimetres. Vacuum wavelength enters the public model in nm.
 const EPS = 1e-8;
 const THICK_DEFAULTS = {
@@ -55,7 +57,7 @@ export function surfaceSag(element, surfaceIndex, y) {
   return sag(surfaceParameters(element, surfaceIndex), y);
 }
 
-function buildBench(model) {
+function buildBench(model, axis = "X", dual = false) {
   const source = model.source ?? {};
   const z = number(source.z, 0);
   const elements = (model.elements ?? [])
@@ -68,7 +70,9 @@ function buildBench(model) {
   const events = [];
   let n = positive(model.mediumN, 1);
 
-  for (const element of elements) {
+  for (const original of elements) {
+    const element = axisPrescription(original, axis);
+    const other = dual ? axisPrescription(original, "Y") : element;
     const kind = element.type;
     const label = element.name || kind || "Optic";
     const start = element.z;
@@ -79,17 +83,27 @@ function buildBench(model) {
     const event = {
       kind, start, end: start, nLeft: n, nRight: n, label,
       radius: positive(element.diameter, 25.4) / 2,
+      radiusY: positive(other.diameter, 25.4) / 2,
     };
     if (Object.hasOwn(THICK_DEFAULTS, kind)) {
       event.end += positive(element.thickness, 4);
-      event.glass = positive(element.n, 1.5168);
+      const glass = materialIndex(element, positive(source.wavelengthNm, 1064));
+      if (glass === null) {
+        warnings.add(`${label} is outside its material's wavelength range and was skipped.`);
+        continue;
+      }
+      event.glass = positive(glass, 1.5168);
       event.front = surfaceParameters(element, 1);
       event.rear = surfaceParameters(element, 2);
+      event.frontY = surfaceParameters(other, 1);
+      event.rearY = surfaceParameters(other, 2);
     } else if (kind === "mirror") {
       event.front = surfaceParameters(element, 1);
+      event.frontY = surfaceParameters(other, 1);
     } else if (kind === "thinLens") {
       event.focalLength = number(element.focalLength, 75);
-      if (Math.abs(event.focalLength) < EPS) {
+      event.focalLengthY = number(other.focalLength, 75);
+      if (Math.min(Math.abs(event.focalLength), Math.abs(event.focalLengthY)) < EPS) {
         warnings.add(`${label} was skipped because its focal length is zero.`);
         continue;
       }
@@ -112,7 +126,7 @@ function buildBench(model) {
       warnings.add(`${label} overlaps ${previous.label} and was skipped.`);
       continue;
     }
-    if (event.front && !validSurfaces(event)) {
+    if (event.front && (!validSurfaces(event) || (dual && !validSurfaces(event, "Y")))) {
       warnings.add(`${label} has invalid geometry at its clear aperture and was skipped.`);
       continue;
     }
@@ -124,13 +138,16 @@ function buildBench(model) {
   return { source, z, left, right, events, index, n: initialIndex(events, z, model.mediumN), warnings };
 }
 
-function validSurfaces(event) {
+function validSurfaces(event, suffix = "") {
+  const aperture = event["radius" + suffix];
+  const frontSurface = event["front" + suffix];
+  const rearSurface = event["rear" + suffix];
   for (let index = 0; index <= 16; index++) {
-    const y = event.radius * index / 16;
-    const front = sag(event.front, y);
-    const rear = event.rear ? sag(event.rear, y) : 0;
+    const y = aperture * index / 16;
+    const front = sag(frontSurface, y);
+    const rear = rearSurface ? sag(rearSurface, y) : 0;
     if (!Number.isFinite(front) || !Number.isFinite(rear)) return false;
-    if (event.rear && event.end + rear <= event.start + front + EPS) return false;
+    if (rearSurface && event.end + rear <= event.start + front + EPS) return false;
   }
   return true;
 }
@@ -195,7 +212,7 @@ function beamRadius(q, lambda) {
 }
 
 function gaussian(model, collectSamples) {
-  const bench = buildBench(model);
+  const bench = buildBench(model, "X", model.source?.elliptical === true);
   const { source, warnings } = bench;
   const lambda = positive(source.wavelengthNm, 1064) * 1e-6;
   const waistX = positive(source.waistX, 0.75);
@@ -238,18 +255,19 @@ function gaussian(model, collectSamples) {
     z = to;
   }
 
-  function power(c) {
-    qx = transformQ(qx, c);
-    qy = transformQ(qy, c);
+  function power(cx, cy) {
+    qx = transformQ(qx, cx);
+    qy = transformQ(qy, cy);
   }
 
-  function refract(parameters, nextN, direction) {
-    power(-(nextN - n) * direction * parameters.c);
+  function refract(x, y, nextN, direction) {
+    const factor = -(nextN - n) * direction;
+    power(factor * x.c, factor * y.c);
     n = nextN;
   }
 
   function checkAperture(event) {
-    if (Math.max(beamRadius(qx, lambda), beamRadius(qy, lambda)) > event.radius) {
+    if (beamRadius(qx, lambda) > event.radius || beamRadius(qy, lambda) > event.radiusY) {
       warnings.add(`${event.label} clips the 1/e² beam envelope. ABCD propagation omits diffraction.`);
     }
   }
@@ -268,19 +286,21 @@ function gaussian(model, collectSamples) {
     } else {
       if (!inside) checkAperture(event);
       if (event.kind === "mirror") {
-        power(2 * n * direction * event.front.c);
+        power(2 * n * direction * event.front.c, 2 * n * direction * event.frontY.c);
         sample(z, n, branch + 1);
         return "reflect";
       }
       if (event.kind === "thinLens") {
-        power(-n / event.focalLength);
+        power(-n / event.focalLength, -n / event.focalLengthY);
       } else {
         const front = forward ? event.front : event.rear;
         const rear = forward ? event.rear : event.front;
-        if (!inside) refract(front, event.glass, direction);
+        const frontY = forward ? event.frontY : event.rearY;
+        const rearY = forward ? event.rearY : event.frontY;
+        if (!inside) refract(front, frontY, event.glass, direction);
         propagate(exit, branch);
         checkAperture(event);
-        refract(rear, exteriorN, direction);
+        refract(rear, rearY, exteriorN, direction);
       }
     }
     sample(z, n, branch);
@@ -561,8 +581,8 @@ function focus(rays) {
   return output;
 }
 
-function trace(model, collectPoints) {
-  const bench = buildBench(model);
+function trace(model, collectPoints, axis = "X") {
+  const bench = buildBench(model, axis);
   const rayCount = Math.round(clamp(positive(bench.source.rayCount, 21), 3, 201));
   const maxAngle = clamp(number(bench.source.halfAngleDeg, 7), 0, 89.5) * Math.PI / 180;
   const rays = Array.from({ length: rayCount }, (_, index) => {
@@ -581,8 +601,18 @@ function trace(model, collectPoints) {
   };
 }
 
+function traceAxes(model, collectPoints) {
+  const x = trace(model, collectPoints);
+  if (!model.source?.elliptical) return x;
+  const y = trace(model, collectPoints, "Y");
+  return {
+    ...x, raysY: y.rays, outputY: y.output,
+    warnings: [...x.warnings.map((message) => `X: ${message}`), ...y.warnings.map((message) => `Y: ${message}`)],
+  };
+}
+
 export function traceRays(model) {
-  return trace(model, true);
+  return traceAxes(model, true);
 }
 
 function fitVariables(model, variables) {
@@ -603,9 +633,9 @@ function updateModel(model, variables, normalized) {
 }
 
 export function fitSystem(model, { mode, targets = {}, variables = [] } = {}) {
-  const evaluate = mode === "ray" ? trace : gaussian;
+  const evaluate = mode === "ray" ? traceAxes : gaussian;
   const fields = mode === "ray"
-    ? ["focusZ", "na"]
+    ? ["focusZ", "na", "focusZY", "naY"]
     : ["waistX", "waistY", "positionX", "positionY"];
   const goals = fields.filter((field) => Number.isFinite(targets[field]));
   const adjustable = fitVariables(model, variables);
@@ -613,7 +643,11 @@ export function fitSystem(model, { mode, targets = {}, variables = [] } = {}) {
   function candidate(values) {
     iterations++;
     const fitModel = updateModel(model, adjustable, values);
-    const { output, warnings } = evaluate(fitModel, false);
+    const evaluation = evaluate(fitModel, false);
+    const { warnings } = evaluation;
+    const output = evaluation.outputY ? {
+      ...evaluation.output, focusZY: evaluation.outputY.focusZ, naY: evaluation.outputY.na,
+    } : evaluation.output;
     const unavailable = warnings.some((warning) => warning.includes("was skipped"));
     const residual = goals.map((field) => {
       const value = output[field];

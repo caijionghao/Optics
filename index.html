@@ -44,7 +44,7 @@
         <section class="panel chart-panel" aria-labelledby="chart-title">
           <div class="panel-header chart-header">
             <div class="section-title"><span class="section-icon" id="chart-icon"></span><h2 id="chart-title">Beam propagation</h2></div>
-            <div class="legend" id="legend"></div>
+            <div class="chart-meta"><div class="legend" id="legend"></div><strong id="vacuum-wavelength"></strong></div>
           </div>
           <div class="bench-plot" id="bench"></div>
           <div class="chart-toolbar">
@@ -52,7 +52,7 @@
             <div class="zoom-tools" aria-label="Plot view">
               <button class="icon-button" id="zoom-out" title="Zoom out" aria-label="Zoom out"></button>
               <button class="icon-button" id="zoom-in" title="Zoom in" aria-label="Zoom in"></button>
-              <button class="icon-button" id="zoom-reset" title="Fit view" aria-label="Fit view"></button>
+              <button class="button quiet compact" id="zoom-reset" title="Reset zoom and center the design"></button>
             </div>
           </div>
         </section>

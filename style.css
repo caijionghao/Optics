@@ -362,3 +362,11 @@ dialog .panel-header { border-bottom: 1px solid var(--line); }
   .workspace-header { min-height: 78px; }
   .bench-plot { height: clamp(210px, 42vh, 316px); }
 }
+
+.chart-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 14px; }
+#vacuum-wavelength { font: 700 11px var(--mono); white-space: nowrap; color: var(--accent-strong); }
+.legend-line.axis-y { border-color: var(--bench-mint); border-top-style: dashed; }
+.optic-more { border: 1px solid var(--line); border-radius: 7px; background: var(--field-bg); }
+.optic-more summary { padding: 8px; cursor: pointer; color: var(--field-label); font-size: 12px; font-weight: 650; }
+.optic-more > .fields { padding: 3px 8px 10px; }
+.field-box input:read-only { color: var(--muted); }

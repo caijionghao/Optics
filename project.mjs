@@ -1,3 +1,5 @@
+import { axisFields, materials } from './prescription.mjs';
+
 export const lightSpeed = 299792.458; // wavelength [nm] × frequency [THz]
 
 export const sourceDefaults = {
@@ -82,6 +84,7 @@ const minValue = {
 const maxValue = { rayCount: 201, halfAngleDeg: 89 };
 
 export function numericField(key, value) {
+  if (key.endsWith('Y') && axisFields.includes(key.slice(0, -1))) key = key.slice(0, -1);
   return Number.isFinite(value)
     && value >= (minValue[key] ?? -Infinity)
     && value <= (maxValue[key] ?? Infinity)
@@ -124,6 +127,13 @@ export function readProject(value) {
     for (const [key, fallback] of Object.entries(catalog[element.type].defaults)) {
       result[key] = readValue(element, key, fallback);
     }
+    for (const key of axisFields) {
+      if (Object.hasOwn(result, key) && element[key + 'Y'] != null) {
+        result[key + 'Y'] = readValue(element, key + 'Y', result[key]);
+      }
+    }
+    if (Object.hasOwn(result, 'n') && Object.hasOwn(materials, element.material)) result.material = element.material;
+    if (['shape', 'front', 'rear'].includes(element.radiusHold)) result.radiusHold = element.radiusHold;
     return result;
   });
   return { source, elements, endZ, mediumN: readValue(raw, 'mediumN', 1) };

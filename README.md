@@ -22,8 +22,10 @@ On macOS or Linux, use `python3` in place of `py -3`. Keep the terminal open and
 
 An example bench opens automatically. Drag an optic to change its position, switch between Gaussian beam and ray tracing, or use **Fit** to target a waist, focus, or numerical aperture. Use **Export project** to keep a prescription as JSON.
 
+Select a lens to edit its **effective focal length**. Open **More** for signed surface radii, glass material, index, center thickness, and aperture. Glass presets calculate refractive index from the vacuum wavelength. Enable **Elliptical beam** or **Trace X and Y planes** in the source inspector to edit the optic axes independently and plot both together. **Reset view** restores the centered, fitted view without changing the design.
+
 ## Development
 
-- Run `node --test physics.test.mjs` for the optics regression suite.
+- Run `node --test physics.test.mjs prescription.test.mjs` for the optics regression suite.
 - Run `go test .` for the desktop asset server and theme persistence. Rebuild the Windows executable with `sh scripts/build-windows.sh` using Go 1.24 or newer. The published binary was built using Go 1.27.5.
 - See [development notes](DEVELOPMENT_NOTES.md) for optical conventions, verification cases, and the CAD backlog.

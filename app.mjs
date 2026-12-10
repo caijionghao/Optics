@@ -1,6 +1,7 @@
 import { createBench } from './bench.mjs';
 import { simulateGaussian, traceRays } from './physics.mjs';
 import { catalog, defaultProject, lightSpeed, numericField, readProject } from './project.mjs';
+import { axisFields, focalLength, hasFocalLength, materialIndex, materials, radiiForFocus, refractiveTypes } from './prescription.mjs';
 import { icon } from './icons.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -10,11 +11,12 @@ const state = {
   tab: 'source',
   selectedId: null,
   spectrum: 'wavelength',
-  targets: { waistX: '', waistY: '', positionX: '', positionY: '', focusZ: '', na: '' },
+  targets: { waistX: '', waistY: '', positionX: '', positionY: '', focusZ: '', na: '', focusZY: '', naY: '' },
   variables: [],
   candidate: null,
   fitMessage: '',
   fitWorker: null,
+  expandedOptics: new Set(),
 };
 const numberFormat = new Intl.NumberFormat('en', { maximumFractionDigits: 3, useGrouping: false });
 
@@ -41,7 +43,7 @@ function setButton(id, glyph, label) {
 const staticButtons = [
   ['open-project', 'open', 'Open project'], ['save-project', 'save', 'Export project'],
   ['mode-gaussian', 'wave', 'Gaussian beam'], ['mode-ray', 'rays', 'Ray tracing'],
-  ['zoom-out', 'minus'], ['zoom-in', 'plus'], ['zoom-reset', 'frame'],
+  ['zoom-out', 'minus'], ['zoom-in', 'plus'], ['zoom-reset', 'frame', 'Reset view'],
   ['tab-source', 'source', 'Source'], ['tab-element', 'lens', 'Element'], ['tab-fit', 'target', 'Fit'],
   ['add-optic', 'plus', 'Add optic'], ['close-catalog', 'close'],
 ];
@@ -114,6 +116,19 @@ function renderResults(result) {
     ];
     $('results-context').textContent = Number.isFinite(out.focusY) ? `Focus height y = ${fmt(out.focusY, 5)} mm` : '';
   }
+  if (!gaussian && elliptical && result.outputY) {
+    const y = result.outputY;
+    metrics[0] = metric('X focus position', out.focusZ, 'mm', 3, out.virtual ? ' · virtual' : '');
+    metrics[1] = metric('X numerical aperture', out.na, '', 5);
+    metrics[2] = metric('X RMS spot radius', Number.isFinite(out.rms) ? out.rms * 1000 : null, 'µm');
+    metrics[3] = metric('X rays reaching output', out.transmitted, `/ ${out.total}`, 0);
+    metrics.push(
+      metric('Y focus position', y.focusZ, 'mm', 3, y.virtual ? ' · virtual' : ''),
+      metric('Y numerical aperture', y.na, '', 5),
+      metric('Y RMS spot radius', Number.isFinite(y.rms) ? y.rms * 1000 : null, 'µm'),
+      metric('Y rays reaching output', y.transmitted, `/ ${y.total}`, 0),
+    );
+  }
   $('results').innerHTML = metrics.join('');
   const warnings = result.warnings ?? [];
   $('warnings').hidden = !warnings.length;
@@ -121,6 +136,7 @@ function renderResults(result) {
 }
 
 function redraw() {
+  $('vacuum-wavelength').textContent = `Vacuum λ = ${fmt(state.system.source.wavelengthNm, 5)} nm`;
   let result;
   try {
     result = state.mode === 'gaussian' ? simulateGaussian(state.system) : traceRays(state.system);
@@ -140,11 +156,12 @@ function updateModeHeader() {
   $('chart-icon').innerHTML = icon(gaussian ? 'wave' : 'rays', 17);
   $('results-title').textContent = gaussian ? 'Beam output' : 'Image analysis';
   $('footer-model').textContent = gaussian ? 'Paraxial Gaussian model' : '2D meridional ray model';
-  const first = gaussian ? (state.system.source.elliptical ? 'X envelope' : 'Beam envelope') : 'Traced rays';
-  const second = gaussian ? (state.system.source.elliptical ? 'Y envelope / waist' : 'Beam waist') : 'Best focus';
-  $('legend').innerHTML = [
-    ['', first], ['violet', second], ['optic', 'Optical element'],
-  ].map(([style, label]) => `<span class="legend-item"><i class="legend-line ${style}"></i>${label}</span>`).join('');
+  const dual = state.system.source.elliptical;
+  const first = gaussian ? (dual ? 'X envelope' : 'Beam envelope') : (dual ? 'X rays' : 'Traced rays');
+  const legend = [['', first]];
+  if (dual) legend.push(['axis-y', gaussian ? 'Y envelope' : 'Y rays']);
+  legend.push(['violet', gaussian ? 'Waist' : 'Best focus'], ['optic', 'Optical element']);
+  $('legend').innerHTML = legend.map(([style, label]) => `<span class="legend-item"><i class="legend-line ${style}"></i>${label}</span>`).join('');
 }
 
 function setMode(mode) {
@@ -205,7 +222,7 @@ function renderOpticList() {
     return `<div class="optic-row${state.selectedId === element.id ? ' active' : ''}">
       <button class="optic-link" data-select="${element.id}" aria-pressed="${state.selectedId === element.id}">
         ${opticIcon(element.type)}
-        <span><strong>${entry.name}</strong><small>${entry.description}</small></span>
+        <span><strong>${entry.name}</strong><small>${focalSummary(element) || entry.description}</small></span>
         <span class="optic-position">${fmt(element.z, 2)} mm</span>
       </button>
       <button class="icon-button" data-remove="${element.id}" title="Delete ${entry.name}" aria-label="Delete ${entry.name}">${icon('trash', 15)}</button>
@@ -267,17 +284,19 @@ function renderSource() {
   const wavelength = wave ? inputField('wavelengthNm', source.wavelengthNm, 'source')
     : inputField('frequency', Number((lightSpeed / source.wavelengthNm).toPrecision(9)), 'source');
   const sourceZ = inputField('z', source.z, 'source', { label: 'Launch position' });
+  const axesToggle = (label) => `<label class="toggle">${label}<input type="checkbox" data-action="elliptical"${source.elliptical ? ' checked' : ''}></label>`;
   if (!gaussian) {
     return inspectorHeading('source', 'Point source', 'Meridional fan · geometric optics') + `<div class="fields">
       <div class="field-grid">${definition}${wavelength}${sourceZ}${inputField('y', source.y, 'source')}
       ${inputField('halfAngleDeg', source.halfAngleDeg, 'source')}${inputField('rayCount', source.rayCount, 'source')}</div>
-      <p class="help">Enter material indices at this wavelength to model refraction.</p></div>`;
+      ${axesToggle('Trace X and Y planes')}
+      <p class="help">Glass presets use the vacuum wavelength to calculate refractive index.</p></div>`;
   }
   const x = source.elliptical ? 'X ' : '';
   return inspectorHeading('wave', 'Gaussian source', 'Fundamental TEM₀₀ beam') + `<div class="fields">
     <div class="field-grid">${definition}${wavelength}${sourceZ}</div>
     <hr class="separator">
-    <label class="toggle">Elliptical beam<input type="checkbox" data-action="elliptical"${source.elliptical ? ' checked' : ''}></label>
+    ${axesToggle('Elliptical beam')}
     <div class="field-grid">
       ${inputField('waistX', Number((source.waistX * 1000).toPrecision(9)), 'source', { label: `${x}Waist radius` })}
       ${inputField('waistPositionX', source.waistPositionX, 'source', { label: `${x}Waist position` })}
@@ -286,23 +305,86 @@ function renderSource() {
     <p class="help">Waists use the 1/e² intensity radius and absolute z positions.</p></div>`;
 }
 
+function focalSummary(element) {
+  if (!hasFocalLength(element)) return '';
+  const label = (axis) => {
+    const f = focalLength(state.system, element, axis);
+    return f === Infinity ? '∞' : Number.isFinite(f) ? `${fmt(f, 2)} mm` : '—';
+  };
+  return state.system.source.elliptical
+    ? `fₓ = ${label('X')} · fᵧ = ${label('Y')}` : `f = ${label('X')}`;
+}
+
+function ensureSecondAxis(element) {
+  for (const key of axisFields) {
+    if (Number.isFinite(element[key])) element[key + 'Y'] ??= element[key];
+  }
+}
+
 function renderElement() {
   const element = state.system.elements.find((optic) => optic.id === state.selectedId);
   if (!element) return '<p class="help">Select an optic in the bench or element list to edit its prescription.</p>';
   const type = catalog[element.type];
-  const keys = ['z', ...Object.keys(type.defaults)].filter((key) => element.type !== 'window' || !['r1', 'r2'].includes(key));
-  const help = {
-    mirror: 'Set radius to 0 for a flat mirror. A negative radius is concave as viewed from the left.',
-    boundary: 'The downstream index starts at this z position and persists until the next boundary or gradient.',
-    gradient: 'An axial index ramp begins at this z position and reaches the downstream index over the ramp length.',
-    thinLens: 'The ideal focal-length model uses a paraxial angular kick and finite clear aperture.',
-  };
-  return inspectorHeading(type.icon, type.name, type.description)
-    + `<div class="fields"><div class="field-grid">${keys.map((key) => inputField(key, element[key], 'element', {
-      label: element.type === 'mirror' && key === 'r1' ? 'Surface radius' : undefined,
-    })).join('')}</div>
-    <p class="help">${help[element.type] ?? 'Positive radii have centers toward +z. Enter 0 for a planar surface.'}</p>
-    <div><button class="button" data-remove="${element.id}">${icon('trash', 14)} Delete element</button></div></div>`;
+  const dual = state.system.source.elliptical;
+  const axes = dual ? ['X', 'Y'] : ['X'];
+  const heading = inspectorHeading(type.icon, type.name, type.description);
+  const position = inputField('z', element.z, 'element');
+  const remove = `<div><button class="button" data-remove="${element.id}">${icon('trash', 14)} Delete element</button></div>`;
+  if (!Object.hasOwn(element, 'diameter')) {
+    return heading + `<div class="fields"><div class="field-grid">${position}
+      ${Object.keys(type.defaults).map((key) => inputField(key, element[key], 'element')).join('')}</div>
+      <p class="help">The downstream index persists until the next index change.</p>${remove}</div>`;
+  }
+
+  const focalFields = hasFocalLength(element) ? axes.map((axis) => inputField('efl' + axis, fieldValue(focalLength(state.system, element, axis)), 'element', {
+    label: dual ? `${axis} effective focal length` : 'Effective focal length',
+    unit: 'mm',
+    extra: focalLength(state.system, element, axis) === Infinity ? 'placeholder="∞"' : '',
+  })).join('') : '';
+  const axisInput = (key) => axes.map((axis) => {
+    const name = key + (axis === 'Y' ? 'Y' : '');
+    const [label, unit] = fieldSpec[key];
+    return inputField(name, fieldValue(element[name] ?? element[key]), 'element', { label: dual ? `${axis} ${label.toLowerCase()}` : label, unit });
+  }).join('');
+  const isGlass = refractiveTypes.includes(element.type);
+  const material = element.material ?? 'custom';
+  const glassFields = isGlass ? dropdown('Material', 'optic-material', Object.entries(materials).map(([key, info]) => [key, info.label]), material)
+    + inputField('n', fieldValue(materialIndex(element, state.system.source.wavelengthNm)), 'element',
+      { extra: material === 'custom' ? '' : 'readonly' })
+    + inputField('thickness', element.thickness, 'element') : '';
+  const shapeFields = Object.keys(type.defaults)
+    .filter((key) => ['r1', 'r2', 'k1', 'k2', 'a4', 'a6'].includes(key) && element.type !== 'window')
+    .map(axisInput).join('');
+  const hold = isGlass && hasFocalLength(element) ? dropdown('When setting focal length', 'radius-hold', [
+    ['shape', 'Preserve curvature ratio'], ['front', 'Hold front radius'], ['rear', 'Hold rear radius'],
+  ], element.radiusHold ?? 'shape') : '';
+  return heading + `<div class="fields">
+    <div class="field-grid">${focalFields}${position}</div>
+    <details class="optic-more" data-optic-more="${element.id}"${state.expandedOptics.has(element.id) ? ' open' : ''}>
+      <summary>More</summary>
+      <div class="fields">
+        <div class="field-grid">${glassFields}${axisInput('diameter')}${shapeFields}</div>
+        ${hold}
+        ${shapeFields ? '<p class="help">Radius 0 is planar. Positive radii have their centers toward +z.</p>' : ''}
+      </div>
+    </details>
+    ${remove}</div>`;
+}
+
+function fieldValue(value) {
+  return Number.isFinite(value) ? Number(value.toPrecision(10)) : '';
+}
+
+function syncElementFields(element) {
+  for (const input of $('inspector-content').querySelectorAll('[data-element]')) {
+    const key = input.dataset.element;
+    const value = key.startsWith('efl') ? focalLength(state.system, element, key.at(-1))
+      : key === 'n' ? materialIndex(element, state.system.source.wavelengthNm)
+      : element[key] ?? element[key.replace(/Y$/, '')];
+    input.value = fieldValue(value);
+    if (key.startsWith('efl')) input.placeholder = value === Infinity ? '∞' : '';
+    if (key === 'n') input.readOnly = (element.material ?? 'custom') !== 'custom';
+  }
 }
 
 function renderMedium() {
@@ -345,7 +427,12 @@ function addVariable(preferElement = false) {
 }
 
 function targetFields() {
-  if (state.mode === 'ray') return [['focusZ', 'Focus position', 'mm'], ['na', 'Numerical aperture', '']];
+  if (state.mode === 'ray') {
+    return state.system.source.elliptical
+      ? [['focusZ', 'X focus position', 'mm'], ['na', 'X numerical aperture', ''],
+        ['focusZY', 'Y focus position', 'mm'], ['naY', 'Y numerical aperture', '']]
+      : [['focusZ', 'Focus position', 'mm'], ['na', 'Numerical aperture', '']];
+  }
   const elliptical = state.system.source.elliptical;
   return [
     ['waistX', elliptical ? 'X waist radius' : 'Waist radius', 'µm'],
@@ -415,7 +502,13 @@ function addOptic(type) {
     state.system.endZ = z + (entry.defaults.thickness ?? entry.defaults.gradientLength ?? 0) + 60;
   }
   const id = 'optic-' + (crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  elements.push({ type, z, id, ...entry.defaults });
+  const element = { type, z, id, ...entry.defaults };
+  if (refractiveTypes.includes(type)) {
+    const material = type === 'window' ? 'uvfs' : 'nbk7';
+    if (materialIndex({ material }, source.wavelengthNm) !== null) element.material = material;
+  }
+  if (source.elliptical) ensureSecondAxis(element);
+  elements.push(element);
   state.selectedId = id;
   state.tab = 'element';
   clearFit();
@@ -449,11 +542,21 @@ function editPrescription(field, group) {
     invalid(field, 'The launch position must be before the plot end.');
     return;
   }
-  owner[key] = value;
+  if (key.startsWith('efl')) {
+    const axis = key.at(-1);
+    const prescription = radiiForFocus(state.system, owner, axis, value);
+    if (!prescription) return invalid(field, 'This focal length cannot be reached with the current material and surface constraints.');
+    for (const [radius, setting] of Object.entries(prescription)) owner[radius + (axis === 'Y' ? 'Y' : '')] = setting;
+  } else owner[key] = value;
   field.removeAttribute('aria-invalid');
   clearFit();
   if (state.tab === 'fit') renderInspector();
-  if (group === 'element') renderOpticList();
+  if (group === 'element') syncElementFields(owner);
+  if (group === 'element' || key === 'wavelengthNm' || key === 'mediumN') renderOpticList();
+  if (group === 'medium' && state.tab === 'element') {
+    const selected = state.system.elements.find((optic) => optic.id === state.selectedId);
+    if (selected) syncElementFields(selected);
+  }
   redraw();
   if (key === 'endZ') bench.reset();
 }
@@ -485,7 +588,7 @@ function runFit() {
   for (const [key] of labels) {
     if (state.targets[key] === '') continue;
     const value = convertFitUnit(key, Number(state.targets[key]));
-    if (!Number.isFinite(value) || (key.startsWith('waist') && value <= 0) || (key === 'na' && value <= 0)) {
+    if (!Number.isFinite(value) || (key.startsWith('waist') && value <= 0) || (key.startsWith('na') && value <= 0)) {
       return fitFailure('Waist radius and NA targets must be positive.');
     }
     targets[key] = value;
@@ -545,6 +648,8 @@ $('project-file').addEventListener('change', async (event) => {
   try {
     if (file.size > 2_000_000) throw new Error('Choose a project under 2 MB.');
     state.system = readProject(JSON.parse(await file.text()));
+    if (state.system.source.elliptical) state.system.elements.forEach(ensureSecondAxis);
+    state.expandedOptics.clear();
     state.selectedId = null;
     state.tab = 'source';
     state.variables = [];
@@ -567,11 +672,24 @@ document.addEventListener('change', ({ target }) => {
     renderInspector();
   } else if (data.action === 'elliptical') {
     state.system.source.elliptical = target.checked;
+    if (target.checked) state.system.elements.forEach(ensureSecondAxis);
+    renderOpticList();
     state.variables = [];
     clearFit();
     updateModeHeader();
     renderInspector();
     redraw();
+  } else if (data.action === 'optic-material' || data.action === 'radius-hold') {
+    const element = state.system.elements.find((optic) => optic.id === state.selectedId);
+    if (!element) return;
+    if (data.action === 'optic-material') {
+      if (target.value === 'custom') element.n = materialIndex(element, state.system.source.wavelengthNm) ?? element.n;
+      element.material = target.value;
+      syncElementFields(element);
+      clearFit();
+      renderOpticList();
+      redraw();
+    } else element.radiusHold = target.value;
   } else if (data.action?.startsWith('fit-owner-')) {
     const index = Number(data.action.split('-').at(-1));
     const [id, field] = target.value.split(':');
@@ -580,6 +698,13 @@ document.addEventListener('change', ({ target }) => {
     renderInspector();
   }
 });
+
+$('inspector-content').addEventListener('toggle', ({ target }) => {
+  const id = target.dataset?.opticMore;
+  if (!id) return;
+  if (target.open) state.expandedOptics.add(id);
+  else state.expandedOptics.delete(id);
+}, true);
 
 document.addEventListener('input', ({ target }) => {
   const { target: key, bound, index } = target.dataset;

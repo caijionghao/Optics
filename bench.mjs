@@ -1,4 +1,5 @@
 import { surfaceSag } from './physics.mjs';
+import { axisPrescription, focalLength, hasFocalLength } from './prescription.mjs';
 
 const svgNS = 'http://www.w3.org/2000/svg';
 const colors = {
@@ -64,7 +65,7 @@ function line(x1, y1, x2, y2, attributes) {
 
 function defaultView({ system, mode, result }) {
   const sourceZ = finite(system?.source?.z) ? system.source.z : 0;
-  let minZ = Math.min(0, sourceZ);
+  let minZ = sourceZ;
   let maxZ = Math.max(sourceZ + 1, finite(system?.endZ) ? system.endZ : sourceZ + 500);
   let maxY = .1;
 
@@ -75,7 +76,7 @@ function defaultView({ system, mode, result }) {
     maxZ = Math.max(maxZ, element.z + (finite(length) ? Math.max(0, length) : 0));
   }
   if (mode === 'ray') {
-    for (const ray of result?.rays ?? []) {
+    for (const ray of [...(result?.rays ?? []), ...(result?.raysY ?? [])]) {
       for (const point of ray.points) {
         if (!finite(point.z) || !finite(point.y)) continue;
         minZ = Math.min(minZ, point.z);
@@ -166,13 +167,13 @@ function gaussianMarkup(system, samples, scales) {
     + (system.source?.elliptical ? envelope('wy', colors.mint, true) : '');
 }
 
-function rayMarkup(rays, scales) {
+function rayMarkup(rays, scales, axisY = false) {
   return rays.map(ray => {
     const clipped = ray.status !== 'transmitted';
-    const color = clipped ? colors.amber : colors.cyan;
+    const color = clipped ? colors.amber : (axisY ? colors.mint : colors.cyan);
     const points = ray.points.filter(point => finite(point.z) && finite(point.y))
       .map(point => [scales.x(point.z), scales.y(point.y)]);
-    const pattern = clipped ? ' stroke-dasharray="4 4"' : '';
+    const pattern = clipped || axisY ? ' stroke-dasharray="4 4"' : '';
     return `<path d="${pathThrough(points)}" fill="none" stroke="${color}" stroke-width="1.25" opacity=".76"${pattern}/>`;
   }).join('');
 }
@@ -186,12 +187,16 @@ function sourceMarkup(system, mode, scales) {
     <circle cx="${x}" cy="${y}" r="3.3" fill="${colors.cyan}"/><title>Source</title></g>`;
 }
 
-function focusMarkup(system, mode, output, scales) {
+function focusMarkup(system, mode, output, scales, outputY) {
   const { x, y, left, right, top, bottom } = scales;
   if (!output) return '';
   const markers = mode === 'ray'
     ? [{ z: output.focusZ, h: output.focusY, text: output.virtual ? 'Virtual focus' : 'Best focus' }]
     : [{ z: output.positionX, h: 0, text: system.source?.elliptical ? 'X waist' : 'Beam waist', virtual: output.virtualX }];
+  if (mode === 'ray' && outputY) {
+    markers[0].text = output.virtual ? 'X virtual focus' : 'X best focus';
+    markers.push({ z: outputY.focusZ, h: outputY.focusY, text: outputY.virtual ? 'Y virtual focus' : 'Y best focus' });
+  }
   if (mode === 'gaussian' && system.source?.elliptical) {
     markers.push({ z: output.positionY, h: 0, text: 'Y waist', virtual: output.virtualY });
   }
@@ -250,7 +255,17 @@ function opticShape(element, cx, cy, halfHeight, selected, pxPerMm, physicalScal
   }
 }
 
-function opticsMarkup(elements, selectedId, view, scales, mode) {
+function focalAnnotation(system, element) {
+  if (!hasFocalLength(element)) return '';
+  const value = (axis) => {
+    const f = focalLength(system, element, axis);
+    return f === Infinity ? '∞' : finite(f) ? `${formatTick(f, .1)} mm` : '—';
+  };
+  return system.source?.elliptical ? `fₓ = ${value('X')} · fᵧ = ${value('Y')}` : `f = ${value('X')}`;
+}
+
+function opticsMarkup(system, selectedId, view, scales, mode) {
+  const elements = system.elements ?? [];
   const { x, y, left, right, top, bottom } = scales;
   const cy = y(0);
   const pxPerMm = (right - left) / (view.zMax - view.zMin);
@@ -262,6 +277,7 @@ function opticsMarkup(elements, selectedId, view, scales, mode) {
       element,
       cx: x(element.z),
       name: String(element.name || opticNames[element.type] || 'Optic'),
+      focus: focalAnnotation(system, element),
       selected: element.id === selectedId,
     }));
   const regions = elements.map(element => {
@@ -274,7 +290,7 @@ function opticsMarkup(elements, selectedId, view, scales, mode) {
   const labelPositions = [];
   const drawLabels = new Set();
   for (const item of [...visible.filter(item => item.selected), ...visible.filter(item => !item.selected)]) {
-    const halfWidth = item.name.length * 3.05 + 5;
+    const halfWidth = Math.max(item.name.length, ...item.focus.split(' · ').map((part) => part.length)) * 2.85 + 4;
     const start = item.cx - halfWidth;
     const end = item.cx + halfWidth;
     if (start >= left && end <= right && !labelPositions.some(([from, to]) => start < to && end > from)) {
@@ -283,20 +299,26 @@ function opticsMarkup(elements, selectedId, view, scales, mode) {
     }
   }
 
-  const glyphs = visible.map(({ element, cx, name, selected }) => {
+  const glyphs = visible.map(({ element, cx, name, focus, selected }) => {
     const diameter = finite(element.diameter) && element.diameter > 0 ? element.diameter : 25;
     const mediumEvent = element.type === 'boundary' || element.type === 'gradient';
     const extent = mediumEvent ? height * .5
       : physicalScale ? cy - y(diameter / 2)
       : clamp(Math.sqrt(diameter) * 9.5, 24, height * .32);
+    const yOptic = system.source?.elliptical && !mediumEvent ? axisPrescription(element, 'Y') : null;
+    const yDiameter = yOptic?.diameter ?? diameter;
+    const yExtent = physicalScale ? cy - y(yDiameter / 2) : clamp(Math.sqrt(yDiameter) * 9.5, 24, height * .32);
+    const yShape = yOptic ? `<g class="bench-y-optic">${opticShape(yOptic, cx, cy, yExtent, false, pxPerMm, physicalScale)}</g>` : '';
     const hitWidth = physicalScale ? Math.max(30, (element.thickness ?? 0) * pxPerMm + 30) : 30;
-    const hitHalfHeight = clamp(extent + 4, 12, Math.max(Math.abs(top - cy), Math.abs(bottom - cy)));
-    const title = `${name} at ${formatTick(element.z, .01)} mm`;
-    const annotation = drawLabels.has(element.id) ? `<text class="bench-annotation" x="${cx}" y="${top + 17}" text-anchor="middle" fill="${selected ? 'var(--bench-annotation-selected)' : colors.muted}">${escapeText(name)}</text>` : '';
-    const guide = selected ? line(cx, top + 23, cx, bottom, 'stroke="var(--bench-guide)" opacity=".35" stroke-dasharray="3 5"') : '';
+    const hitHalfHeight = clamp(Math.max(extent, yOptic ? yExtent : 0) + 4, 12, Math.max(Math.abs(top - cy), Math.abs(bottom - cy)));
+    const title = `${name} at ${formatTick(element.z, .01)} mm${focus ? `, ${focus}` : ''}`;
+    const focalLines = focus ? focus.split(' · ') : [];
+    const focalText = focalLines.map((label, index) => `<text class="bench-annotation bench-focal" x="${cx}" y="${top + 31 + 12 * index}" text-anchor="middle">${escapeText(label)}</text>`).join('');
+    const annotation = drawLabels.has(element.id) ? `<text class="bench-annotation" x="${cx}" y="${top + 17}" text-anchor="middle" fill="${selected ? 'var(--bench-annotation-selected)' : colors.muted}">${escapeText(name)}</text>${focalText}` : '';
+    const guide = selected ? line(cx, top + 23 + focalLines.length * 12, cx, bottom, 'stroke="var(--bench-guide)" opacity=".35" stroke-dasharray="3 5"') : '';
     return `<g class="bench-optic" tabindex="0" role="button" aria-label="${escapeText(title)}" aria-pressed="${selected}" data-optic-id="${escapeText(element.id)}">
       <title>${escapeText(title)}</title>
-      ${guide}${opticShape(element, cx, cy, extent, selected, pxPerMm, physicalScale)}
+      ${guide}${opticShape(element, cx, cy, extent, selected, pxPerMm, physicalScale)}${yShape}
       <rect class="bench-hit" x="${cx - 15}" y="${cy - hitHalfHeight}" width="${hitWidth}" height="${2 * hitHalfHeight}" rx="4" fill="transparent"/>
       ${annotation}</g>`;
   }).join('');
@@ -338,21 +360,24 @@ export function createBench(container, { onSelect, onMove, onMoveEnd } = {}) {
     const { left, right, top, bottom } = scales;
     const { system, mode, result, selectedId } = state;
     const { grid, labels } = gridMarkup(view, scales, mode);
-    const optics = opticsMarkup(system.elements ?? [], selectedId, view, scales, mode);
+    const optics = opticsMarkup(system, selectedId, view, scales, mode);
     const data = mode === 'ray'
-      ? rayMarkup(result?.rays ?? [], scales)
+      ? rayMarkup(result?.rays ?? [], scales) + rayMarkup(result?.raysY ?? [], scales, true)
       : gaussianMarkup(system, result?.samples ?? [], scales);
 
     svg.innerHTML = `<defs><clipPath id="${clipId}"><rect x="${left}" y="${top}" width="${right - left}" height="${bottom - top}"/></clipPath></defs>
       <style>
         .bench-axis-label { font: 10px ui-monospace, monospace; fill: ${colors.muted}; }
         .bench-annotation { font: 600 10.5px system-ui, sans-serif; paint-order: stroke; stroke: var(--bench-bg); stroke-width: 4px; stroke-linejoin: round; }
+        .bench-focal { fill: ${colors.cyan}; }
+        .bench-y-optic [stroke] { stroke: ${colors.mint}; stroke-dasharray: 4 3; }
+        .bench-y-optic [fill]:not([fill="none"]) { fill-opacity: .18; }
         .bench-optic { cursor: ew-resize; outline: none; }
         .bench-optic:hover .bench-hit, .bench-optic:focus-visible .bench-hit { fill: var(--bench-hit); stroke: var(--bench-hit-edge); }
       </style>
       <rect x="${left}" y="${top}" width="${right - left}" height="${bottom - top}" fill="none" stroke="${colors.grid}"/>
       <g clip-path="url(#${clipId})">
-        ${optics.regions}${grid}${data}${focusMarkup(system, mode, result?.output, scales)}
+        ${optics.regions}${grid}${data}${focusMarkup(system, mode, result?.output, scales, result?.outputY)}
         ${optics.glyphs}${sourceMarkup(system, mode, scales)}
       </g>${labels}`;
     if (focusedOptic !== null && focusedOptic !== undefined) {
