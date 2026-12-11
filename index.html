@@ -66,6 +66,11 @@
           <ul id="warnings" class="warnings" hidden></ul>
         </section>
 
+        <details class="panel aberration-panel" id="aberration-panel" hidden>
+          <summary class="panel-header">Ray aberrations</summary>
+          <div class="inspector-content" id="aberration-content"></div>
+        </details>
+
         <section class="panel optics-panel" aria-labelledby="optics-title">
           <div class="panel-header">
             <div class="section-title"><span class="section-icon" id="optics-icon"></span><h2 id="optics-title">Optical elements</h2><span id="optic-count" class="count"></span></div>
@@ -84,14 +89,10 @@
             <button id="tab-source" aria-pressed="true"></button>
             <button id="tab-element" aria-pressed="false"></button>
             <button id="tab-fit" aria-pressed="false"></button>
+            <button id="tab-environment" aria-pressed="false"></button>
+            <button id="tab-display" aria-pressed="false"></button>
           </div>
           <div id="inspector-content" class="inspector-content"></div>
-        </section>
-        <section class="panel medium-panel" aria-labelledby="medium-title">
-          <div class="panel-header">
-            <div class="section-title"><span class="section-icon" id="medium-icon"></span><h2 id="medium-title">Environment</h2></div>
-          </div>
-          <div id="medium-content" class="inspector-content"></div>
         </section>
       </aside>
     </div>

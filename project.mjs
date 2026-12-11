@@ -1,6 +1,8 @@
 import { axisFields, materials } from './prescription.mjs';
+import { compileIndexExpression, DEFAULT_REGION_OPACITY, isMediumChange, validRegionColor } from './medium.mjs';
 
 export const lightSpeed = 299792.458; // wavelength [nm] × frequency [THz]
+export const defaultDisplay = { names: true, focalLengths: true, waist: true, rayleigh: true, regions: true };
 
 export const sourceDefaults = {
   z: 0,
@@ -12,6 +14,8 @@ export const sourceDefaults = {
   waistPositionY: 0,
   elliptical: false,
   halfAngleDeg: 8,
+  fullCircle: false,
+  rayImagePath: '',
   rayCount: 31,
 };
 
@@ -41,15 +45,23 @@ export const catalog = {
     defaults: { diameter: 25.4, thickness: 4, n: 1.46, r1: 0, r2: 0 },
   },
   mirror: {
-    name: 'On-axis mirror', description: 'Flat or spherical reflector', icon: 'mirror',
-    defaults: { diameter: 25.4, r1: -120 },
+    name: 'Curved mirror', description: 'Mirror from an earlier project', icon: 'mirror', legacy: true,
+    defaults: { diameter: 25.4, r1: -120, incidenceDeg: 0 },
+  },
+  steeringMirror: {
+    name: 'Steering mirror', description: 'Lens equivalent along the unfolded path', icon: 'mirror',
+    defaults: { diameter: 25.4, r1: -120, incidenceDeg: 0 },
+  },
+  reflectingMirror: {
+    name: 'Reflecting mirror', description: 'Physical curved surface for ray collection', icon: 'mirror', rayOnly: true,
+    defaults: { diameter: 25.4, r1: -120, incidenceDeg: 0 },
   },
   boundary: {
     name: 'Index boundary', description: 'Planar transition to a new medium', icon: 'boundary',
     defaults: { nEnd: 1.00027 },
   },
   gradient: {
-    name: 'Index gradient', description: 'Linear axial refractive-index ramp', icon: 'gradient',
+    name: 'Index gradient', description: 'Linear or custom axial index profile', icon: 'gradient',
     defaults: { nEnd: 1.04, gradientLength: 45 },
   },
 };
@@ -58,6 +70,8 @@ export function defaultProject() {
   return {
     source: { ...sourceDefaults },
     mediumN: 1,
+    mediumOpacity: DEFAULT_REGION_OPACITY,
+    display: { ...defaultDisplay },
     endZ: 390,
     elements: [
       { type: 'planoConvex', id: 'lens-1', z: 90, ...catalog.planoConvex.defaults },
@@ -70,6 +84,9 @@ export function defaultProject() {
 const supportedSource = Object.keys(sourceDefaults);
 const minValue = {
   mediumN: 1e-6,
+  mediumOpacity: 0,
+  opacity: 0,
+  incidenceDeg: -89.9,
   n: 1e-6,
   nEnd: 1e-6,
   wavelengthNm: 1e-6,
@@ -81,7 +98,7 @@ const minValue = {
   thickness: 0.001,
   gradientLength: 0.001,
 };
-const maxValue = { rayCount: 201, halfAngleDeg: 89 };
+const maxValue = { rayCount: 201, halfAngleDeg: 89, incidenceDeg: 89.9, mediumOpacity: 1, opacity: 1 };
 
 export function numericField(key, value) {
   if (key.endsWith('Y') && axisFields.includes(key.slice(0, -1))) key = key.slice(0, -1);
@@ -108,9 +125,9 @@ export function readProject(value) {
   }
   const source = {};
   for (const key of supportedSource) {
-    source[key] = key === 'elliptical'
-      ? raw.source[key] === true
-      : readValue(raw.source, key, sourceDefaults[key]);
+    if (typeof sourceDefaults[key] === 'boolean') source[key] = raw.source[key] === true;
+    else if (key === 'rayImagePath') source[key] = typeof raw.source[key] === 'string' && /^[a-zA-Z0-9_-]{1,80}:[+-]$/.test(raw.source[key]) ? raw.source[key] : '';
+    else source[key] = readValue(raw.source, key, sourceDefaults[key]);
   }
   const endZ = readValue(raw, 'endZ', 390);
   if (endZ <= source.z) throw new Error('The plot end must be beyond the source.');
@@ -127,6 +144,11 @@ export function readProject(value) {
     for (const [key, fallback] of Object.entries(catalog[element.type].defaults)) {
       result[key] = readValue(element, key, fallback);
     }
+    if (element.type === 'asphere') {
+      for (const key of ['a4Rear', 'a6Rear']) {
+        if (element[key] != null || element[key + 'Y'] != null) result[key] = readValue(element, key, 0);
+      }
+    }
     for (const key of axisFields) {
       if (Object.hasOwn(result, key) && element[key + 'Y'] != null) {
         result[key + 'Y'] = readValue(element, key + 'Y', result[key]);
@@ -134,7 +156,18 @@ export function readProject(value) {
     }
     if (Object.hasOwn(result, 'n') && Object.hasOwn(materials, element.material)) result.material = element.material;
     if (['shape', 'front', 'rear'].includes(element.radiusHold)) result.radiusHold = element.radiusHold;
+    if (element.type === 'boundary' && element.n != null) result.nEnd = readValue(element, 'n', result.nEnd);
+    if (isMediumChange(element.type) && validRegionColor(element.color)) result.color = element.color;
+    if (isMediumChange(element.type) && element.opacity != null) result.opacity = readValue(element, 'opacity', DEFAULT_REGION_OPACITY);
+    if (element.type === 'gradient' && (element.indexProfile === 'custom' || element.indexExpression != null)) {
+      compileIndexExpression(element.indexExpression);
+      result.indexExpression = element.indexExpression;
+      if (element.indexProfile === 'custom') result.indexProfile = 'custom';
+    }
     return result;
   });
-  return { source, elements, endZ, mediumN: readValue(raw, 'mediumN', 1) };
+  const display = Object.fromEntries(Object.entries(defaultDisplay).map(([key, fallback]) => [key,
+    typeof raw.display?.[key] === 'boolean' ? raw.display[key] : fallback]));
+  return { source, elements, endZ, display, mediumN: readValue(raw, 'mediumN', 1),
+    mediumOpacity: readValue(raw, 'mediumOpacity', DEFAULT_REGION_OPACITY) };
 }

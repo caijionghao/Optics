@@ -51,7 +51,7 @@ test('elliptical optics drive separate Gaussian and ray focal behavior', () => {
     elements: system.elements.map((element) => element === lens ? { ...lens, r1: lens.r1Y, r2: lens.r2Y } : element) };
   near(dual.output.positionY, simulateGaussian(reference).output.positionX);
   const ray = traceRays(system);
-  assert.equal(ray.raysY.length, system.source.rayCount);
+  assert.equal(ray.raysY.filter((sample) => !sample.launchedBackward).length, system.source.rayCount);
   assert.ok(Math.abs(ray.output.focusZ - ray.outputY.focusZ) > 5);
 
   const reopened = readProject({ format: 'optics-workbench', version: 1, system });

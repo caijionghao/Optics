@@ -1,23 +1,28 @@
 import { createBench } from './bench.mjs';
-import { simulateGaussian, traceRays } from './physics.mjs';
+import { DEFAULT_WAIST_AREA_OVERLAP, FIT_POSITION_TOLERANCE_MM, simulateGaussian, traceRays } from './physics.mjs';
 import { catalog, defaultProject, lightSpeed, numericField, readProject } from './project.mjs';
-import { axisFields, focalLength, hasFocalLength, materialIndex, materials, radiiForFocus, refractiveTypes } from './prescription.mjs';
+import { axisFields, flipLens, focalLength, hasFocalLength, materialIndex, materials, mirrorModel, radiiForFocus, refractiveTypes } from './prescription.mjs';
+import { axialProfile, DEFAULT_INDEX_EXPRESSION, isMediumChange, regionColor, validRegionColor } from './medium.mjs';
 import { icon } from './icons.mjs';
 
 const $ = (id) => document.getElementById(id);
+const inspectorTabs = ['source', 'element', 'fit', 'environment', 'display'];
 const state = {
   system: defaultProject(),
   mode: 'gaussian',
   tab: 'source',
   selectedId: null,
   spectrum: 'wavelength',
-  targets: { waistX: '', waistY: '', positionX: '', positionY: '', focusZ: '', na: '', focusZY: '', naY: '' },
+  targets: { waistX: '', waistY: '', positionX: '', positionY: '', focusZ: '', na: '', focusZY: '', naY: '',
+    overlap: String(100 * DEFAULT_WAIST_AREA_OVERLAP) },
   variables: [],
-  candidate: null,
-  fitMessage: '',
+  fitMessage: null,
   fitWorker: null,
   expandedOptics: new Set(),
+  result: null,
+  compareLensId: null,
 };
+const availableInMode = (type) => state.mode === 'ray' || !catalog[type].rayOnly;
 const numberFormat = new Intl.NumberFormat('en', { maximumFractionDigits: 3, useGrouping: false });
 
 function fmt(value, digits = 3) {
@@ -45,13 +50,14 @@ const staticButtons = [
   ['mode-gaussian', 'wave', 'Gaussian beam'], ['mode-ray', 'rays', 'Ray tracing'],
   ['zoom-out', 'minus'], ['zoom-in', 'plus'], ['zoom-reset', 'frame', 'Reset view'],
   ['tab-source', 'source', 'Source'], ['tab-element', 'lens', 'Element'], ['tab-fit', 'target', 'Fit'],
+  ['tab-environment', 'globe', 'Environment'], ['tab-display', 'sliders', 'Display'],
   ['add-optic', 'plus', 'Add optic'], ['close-catalog', 'close'],
 ];
 
 for (const args of staticButtons) setButton(...args);
 for (const [id, glyph] of [
   ['results-icon', 'target'], ['optics-icon', 'layers'], ['inspector-icon', 'sliders'],
-  ['medium-icon', 'globe'], ['catalog-icon', 'layers'],
+  ['catalog-icon', 'layers'],
 ]) $(id).innerHTML = icon(glyph, 17);
 
 $('chart-hint').innerHTML = `${icon('move', 13)} Drag optics or pan · Scroll to zoom`;
@@ -65,11 +71,11 @@ const bench = createBench($('bench'), {
     clearFit();
     redraw();
     renderOpticList();
-    const field = $('inspector-content').querySelector('[data-element="z"]');
+    const field = $('inspector-content').querySelector('[data-element="z"], [data-region="z"]');
     if (state.selectedId === id && field && field !== document.activeElement) field.value = element.z;
   },
   onMoveEnd(id) {
-    if (id === state.selectedId && state.tab === 'element') renderInspector();
+    if (id === state.selectedId && ['element', 'environment'].includes(state.tab)) renderInspector();
   },
 });
 
@@ -92,8 +98,7 @@ function renderResults(result) {
   let metrics;
   if (gaussian) {
     const waist = out.waistX;
-    const wavelength = state.system.source.wavelengthNm * 1e-6;
-    const rayleigh = Number.isFinite(waist) && out.n > 0 ? Math.PI * out.n * waist ** 2 / wavelength : null;
+    const rayleigh = out.rayleighX;
     const angle = rayleigh > 0 ? 1000 * waist / rayleigh : null;
     metrics = [
       metric(elliptical ? 'X waist radius' : 'Waist radius', Number.isFinite(waist) ? waist * 1000 : null, 'µm'),
@@ -101,6 +106,8 @@ function renderResults(result) {
       ...(elliptical ? [
         metric('Y waist radius', Number.isFinite(out.waistY) ? out.waistY * 1000 : null, 'µm'),
         metric('Y waist position', out.positionY, 'mm', 3, out.virtualY ? ' · virtual' : ''),
+        metric('X Rayleigh range', rayleigh, 'mm'),
+        metric('Y Rayleigh range', out.rayleighY, 'mm'),
       ] : [
         metric('Rayleigh range', rayleigh, 'mm'),
         metric('Half divergence', angle, 'mrad'),
@@ -110,24 +117,35 @@ function renderResults(result) {
   } else {
     metrics = [
       metric('Best focus position', out.focusZ, 'mm', 3, out.virtual ? ' · virtual' : ''),
-      metric('Numerical aperture', out.na, '', 5),
+      metric('Image-side NA', out.na, '', 5),
       metric('RMS spot radius', Number.isFinite(out.rms) ? out.rms * 1000 : null, 'µm'),
-      metric('Rays reaching output', out.transmitted, `/ ${out.total ?? state.system.source.rayCount}`, 0),
+      metric('Rays collected', out.transmitted, `/ ${out.total ?? state.system.source.rayCount}`, 0),
     ];
-    $('results-context').textContent = Number.isFinite(out.focusY) ? `Focus height y = ${fmt(out.focusY, 5)} mm` : '';
+    $('results-context').textContent = [
+      Number.isFinite(out.focusY) ? `Focus height y = ${fmt(out.focusY, 5)} mm` : '',
+      out.reflected ? `${out.reflected} collected rays reflected` : '',
+    ].filter(Boolean).join(' · ');
   }
   if (!gaussian && elliptical && result.outputY) {
     const y = result.outputY;
     metrics[0] = metric('X focus position', out.focusZ, 'mm', 3, out.virtual ? ' · virtual' : '');
-    metrics[1] = metric('X numerical aperture', out.na, '', 5);
+    metrics[1] = metric('X image-side NA', out.na, '', 5);
     metrics[2] = metric('X RMS spot radius', Number.isFinite(out.rms) ? out.rms * 1000 : null, 'µm');
-    metrics[3] = metric('X rays reaching output', out.transmitted, `/ ${out.total}`, 0);
+    metrics[3] = metric('X rays collected', out.transmitted, `/ ${out.total}`, 0);
     metrics.push(
       metric('Y focus position', y.focusZ, 'mm', 3, y.virtual ? ' · virtual' : ''),
-      metric('Y numerical aperture', y.na, '', 5),
+      metric('Y image-side NA', y.na, '', 5),
       metric('Y RMS spot radius', Number.isFinite(y.rms) ? y.rms * 1000 : null, 'µm'),
-      metric('Y rays reaching output', y.transmitted, `/ ${y.total}`, 0),
+      metric('Y rays collected', y.transmitted, `/ ${y.total}`, 0),
     );
+  }
+  if (!gaussian && (state.system.source.fullCircle || Number.isFinite(out.sourceNABackward) || Number.isFinite(result.outputY?.sourceNABackward))) {
+    const collection = (output, axis = '') => [
+      metric(`${axis}Source-side NA (+z)`, output.sourceNAForward, '', 5),
+      metric(`${axis}Source-side NA (−z)`, output.sourceNABackward, '', 5),
+    ];
+    metrics.push(...collection(out, elliptical ? 'X ' : ''));
+    if (result.outputY) metrics.push(...collection(result.outputY, 'Y '));
   }
   $('results').innerHTML = metrics.join('');
   const warnings = result.warnings ?? [];
@@ -144,8 +162,83 @@ function redraw() {
     console.error(error);
     result = { samples: [], rays: [], output: {}, warnings: ['This optical prescription could not be calculated. Check the source, media, and element geometry.'] };
   }
+  state.result = result;
   renderResults(result);
-  bench.update({ system: state.system, result, mode: state.mode, selectedId: state.selectedId });
+  const imagePath = $('ray-image-path');
+  if (imagePath) imagePath.innerHTML = rayImagePathOptions();
+  renderAberrations();
+  const movableIds = new Set(state.tab === 'fit' ? state.variables.filter(({ id }) => id !== 'source').map(({ id }) => id) : []);
+  bench.update({ system: state.system, result, mode: state.mode, selectedId: state.selectedId, movableIds });
+  renderBenchLegend(movableIds.size > 0);
+}
+
+function rayImagePathOptions() {
+  const paths = state.result?.paths ?? [];
+  if (state.mode !== 'ray' || paths.length < 2) return '';
+  const active = paths.find(({ key }) => key === state.result.imagePath);
+  const label = (path) => path?.label === path?.kind ? catalog[path.kind]?.name ?? path.label : path?.label;
+  const options = [['', `Automatic${active ? ' · ' + label(active) : ''}`], ...paths.map((path) => [path.key,
+    `${label(path)}${path.kind ? ' · from ' + (path.key.endsWith('+') ? 'left' : 'right') : ''} · ${path.count} rays${path.reflected ? ' · reflected rays' : ''}`])];
+  const selection = paths.some(({ key }) => key === state.system.source.rayImagePath) ? state.system.source.rayImagePath : '';
+  return dropdown('Image path', 'ray-image-path', options, selection);
+}
+
+function canFlip(element) {
+  return !!element && refractiveTypes.includes(element.type) && element.type !== 'window';
+}
+
+function aberrationPlot(series, axis) {
+  const values = series.flatMap(({ fan }) => fan);
+  if (!values.length) return '<p class="help">A finite focus is needed to plot the ray fan.</p>';
+  const extent = Math.max(.001, ...values.map(({ transverse }) => Math.abs(1000 * transverse)));
+  const x = (pupil) => 326 + 255 * Math.max(-1, Math.min(1, pupil));
+  const y = (error) => 92 - 67 * error * 1000 / extent;
+  const dots = series.map(({ fan, style }) => fan.map(({ pupil, transverse }) =>
+    `<circle class="${style}" cx="${x(pupil).toFixed(2)}" cy="${y(transverse).toFixed(2)}" r="3"><title>Pupil ${fmt(pupil, 4)} · ${fmt(1000 * transverse, 5)} µm</title></circle>`).join('')).join('');
+  return `<svg class="aberration-chart" viewBox="0 0 612 207" role="img" aria-label="${axis} transverse ray fan at best focus">
+    <path d="M71 25H581V159H71Z M71 92H581 M326 25V159" fill="none" class="aberration-grid"/>
+    <text x="64" y="29" text-anchor="end">${fmt(extent, 3)}</text><text x="64" y="96" text-anchor="end">0</text>
+    <text x="64" y="163" text-anchor="end">−${fmt(extent, 3)}</text>
+    <text x="71" y="177" text-anchor="middle">−1</text><text x="326" y="177" text-anchor="middle">0</text><text x="581" y="177" text-anchor="middle">1</text>
+    <text x="326" y="197" text-anchor="middle">Normalized pupil height</text>
+    <text transform="translate(13 92) rotate(-90)" text-anchor="middle">Transverse error (µm)</text>
+    ${dots}</svg>`;
+}
+
+function renderAberrations() {
+  const panel = $('aberration-panel');
+  panel.hidden = state.mode !== 'ray';
+  if (panel.hidden || !panel.open) return;
+  const result = state.result;
+  const lens = state.system.elements.find(({ id }) => id === state.selectedId);
+  const eligible = canFlip(lens);
+  const compare = eligible && state.compareLensId === lens.id;
+  const alternate = compare ? traceRays({ ...state.system, source: { ...state.system.source, rayImagePath: result?.imagePath ?? '' },
+    elements: state.system.elements.map((element) => element === lens ? flipLens(element) : element),
+  }) : null;
+  const flipped = alternate?.imagePath === result?.imagePath ? alternate : null;
+  const axes = state.system.source.elliptical ? ['X', 'Y'] : ['X'];
+  const row = (label, fan, output, style) => {
+    const peak = fan.length ? Math.max(...fan.map(({ transverse }) => Math.abs(transverse))) : null;
+    const length = (value) => Number.isFinite(value) ? `${fmt(value * 1000, 5)} µm` : '—';
+    return `<tr><th scope="row"><i class="aberration-dot ${style}"></i>${label}</th><td>${length(fan.length ? output?.rms : null)}</td><td>${length(peak)}</td>
+      <td>${fan.length && Number.isFinite(output?.focusZ) ? `${fmt(output.focusZ, 5)} mm` : '—'}</td></tr>`;
+  };
+  $('aberration-content').innerHTML = `<div class="fields">
+    <p class="help">Transverse error is measured from the spot centroid at each orientation’s best RMS focus. Pupil height is measured at the last optic and divided by its clear radius.</p>
+    ${eligible ? `<div><button class="button" data-action="compare-flipped" aria-pressed="${compare}">${compare ? 'Hide flipped comparison' : `Compare flipped ${safe(catalog[lens.type].name.toLowerCase())}`}</button></div>`
+      : '<p class="help">Select a lens to compare its two orientations.</p>'}
+    ${compare && !flipped ? '<p class="help">The flipped lens does not form the selected image path.</p>' : ''}
+    ${axes.map((axis) => {
+      const suffix = axis === 'Y' ? 'Y' : '';
+      const fan = result?.['fan' + suffix] ?? [];
+      const flippedFan = flipped?.['fan' + suffix] ?? [];
+      const series = [{ fan, style: 'fan-current' }, { fan: flippedFan, style: 'fan-flipped' }];
+      return `<section class="aberration-axis" aria-label="${axis} plane">${axes.length > 1 ? `<h3>${axis} plane</h3>` : ''}
+        ${aberrationPlot(series, axis)}<table class="aberration-table"><thead><tr><th>Orientation</th><th>RMS radius</th><th>Peak error</th><th>Focus z</th></tr></thead>
+        <tbody>${row('Current', fan, result?.['output' + suffix], 'fan-current')}
+        ${compare ? row('Flipped', flippedFan, flipped?.['output' + suffix], 'fan-flipped') : ''}</tbody></table></section>`;
+    }).join('')}</div>`;
 }
 
 function updateModeHeader() {
@@ -156,11 +249,22 @@ function updateModeHeader() {
   $('chart-icon').innerHTML = icon(gaussian ? 'wave' : 'rays', 17);
   $('results-title').textContent = gaussian ? 'Beam output' : 'Image analysis';
   $('footer-model').textContent = gaussian ? 'Paraxial Gaussian model' : '2D meridional ray model';
+}
+
+function renderBenchLegend(hasMovableOptics) {
+  const gaussian = state.mode === 'gaussian';
   const dual = state.system.source.elliptical;
   const first = gaussian ? (dual ? 'X envelope' : 'Beam envelope') : (dual ? 'X rays' : 'Traced rays');
   const legend = [['', first]];
-  if (dual) legend.push(['axis-y', gaussian ? 'Y envelope' : 'Y rays']);
-  legend.push(['violet', gaussian ? 'Waist' : 'Best focus'], ['optic', 'Optical element']);
+  if (dual) legend.push([gaussian ? 'axis-y' : 'axis-y-ray', gaussian ? 'Y envelope' : 'Y rays']);
+  if (state.system.display.waist) legend.push(['violet', gaussian ? 'Waist' : 'Best focus']);
+  legend.push(['optic', 'Optical element']);
+  if (!gaussian && state.result?.rays?.some((ray) => !ray.collected)) legend.push(['uncollected', 'Uncollected']);
+  if (state.system.elements.some(({ type }) => mirrorModel(type, state.mode) === 'steering')) legend.push(['mirror', 'Steering mirror']);
+  if (!gaussian && state.system.elements.some(({ type }) => mirrorModel(type, state.mode) === 'reflecting')) legend.push(['reflecting', 'Reflecting mirror']);
+  if (state.system.display.regions && state.result?.regions?.some(({ id }) =>
+    (state.system.elements.find((element) => element.id === id)?.opacity ?? state.system.mediumOpacity) > 0)) legend.push(['medium', 'Index region']);
+  if (hasMovableOptics) legend.push(['movable', 'Movable in fit']);
   $('legend').innerHTML = legend.map(([style, label]) => `<span class="legend-item"><i class="legend-line ${style}"></i>${label}</span>`).join('');
 }
 
@@ -168,9 +272,15 @@ function setMode(mode) {
   if (state.mode === mode) return;
   state.mode = mode;
   state.variables = [];
+  const selected = state.system.elements.find(({ id }) => id === state.selectedId);
+  if (selected && !availableInMode(selected.type)) {
+    state.selectedId = null;
+    if (state.tab === 'element') state.tab = 'source';
+  }
   clearFit();
   if (state.tab === 'fit') addVariable(true);
   updateModeHeader();
+  renderOpticList();
   renderInspector();
   redraw();
   bench.reset();
@@ -180,21 +290,21 @@ function setTab(tab) {
   if (tab === 'fit' && state.tab !== 'fit' && !state.variables.length) addVariable(true);
   state.tab = tab;
   renderInspector();
+  redraw();
 }
 
 function selectOptic(id) {
-  if (!state.system.elements.some((optic) => optic.id === id)) return;
+  const element = state.system.elements.find((optic) => optic.id === id);
+  if (!element || !availableInMode(element.type)) return;
   state.selectedId = id;
-  setTab('element');
+  setTab(isMediumChange(element.type) ? 'environment' : 'element');
   renderOpticList();
-  redraw();
 }
 
 function clearFit() {
   state.fitWorker?.terminate();
   state.fitWorker = null;
-  state.candidate = null;
-  state.fitMessage = '';
+  state.fitMessage = null;
 }
 
 function removeOptic(id) {
@@ -210,12 +320,16 @@ function removeOptic(id) {
 
 function opticIcon(type) {
   const entry = catalog[type];
-  const purple = ['boundary', 'gradient', 'mirror'].includes(type) ? ' purple' : '';
+  const purple = isMediumChange(type) || mirrorModel(type) ? ' purple' : '';
   return `<span class="optic-symbol${purple}">${icon(entry.icon, 17)}</span>`;
 }
 
+function environmentChanges() {
+  return state.system.elements.filter(({ type }) => isMediumChange(type)).sort((a, b) => a.z - b.z);
+}
+
 function renderOpticList() {
-  const elements = [...state.system.elements].sort((a, b) => a.z - b.z);
+  const elements = state.system.elements.filter(({ type }) => !isMediumChange(type) && availableInMode(type)).sort((a, b) => a.z - b.z);
   $('optic-count').textContent = elements.length;
   $('optic-list').innerHTML = elements.length ? elements.map((element) => {
     const entry = catalog[element.type];
@@ -251,8 +365,11 @@ const fieldSpec = {
   k2: ['Rear conic', ''],
   a4: ['Front A₄', 'mm⁻³'],
   a6: ['Front A₆', 'mm⁻⁵'],
+  a4Rear: ['Rear A₄', 'mm⁻³'],
+  a6Rear: ['Rear A₆', 'mm⁻⁵'],
   nEnd: ['Downstream index', ''],
   gradientLength: ['Ramp length', 'mm'],
+  incidenceDeg: ['Angle of incidence', '°'],
   mediumN: ['Background index', ''],
   endZ: ['Plot end position', 'mm'],
 };
@@ -286,11 +403,14 @@ function renderSource() {
   const sourceZ = inputField('z', source.z, 'source', { label: 'Launch position' });
   const axesToggle = (label) => `<label class="toggle">${label}<input type="checkbox" data-action="elliptical"${source.elliptical ? ' checked' : ''}></label>`;
   if (!gaussian) {
-    return inspectorHeading('source', 'Point source', 'Meridional fan · geometric optics') + `<div class="fields">
+    return inspectorHeading('source', 'Point source', 'Meridional rays · geometric optics') + `<div class="fields">
       <div class="field-grid">${definition}${wavelength}${sourceZ}${inputField('y', source.y, 'source')}
-      ${inputField('halfAngleDeg', source.halfAngleDeg, 'source')}${inputField('rayCount', source.rayCount, 'source')}</div>
+      ${source.fullCircle ? '' : inputField('halfAngleDeg', source.halfAngleDeg, 'source')}
+      ${inputField('rayCount', source.rayCount, 'source', { label: source.fullCircle ? 'Rays per entrance pupil' : 'Ray count' })}</div>
+      ${dropdown('Emission', 'ray-emission', [['fan', 'Forward fan + rear rays'], ['full', 'All directions (360°)']], source.fullCircle ? 'full' : 'fan')}
+      <div id="ray-image-path">${rayImagePathOptions()}</div>
       ${axesToggle('Trace X and Y planes')}
-      <p class="help">Glass presets use the vacuum wavelength to calculate refractive index.</p></div>`;
+      <p class="help">${source.fullCircle ? 'Full-circle rays cover the traced plane.' : 'The point source also emits rear rays. A reflector behind it can return them into the image path.'} Dashed rays fall outside the selected image path.</p></div>`;
   }
   const x = source.elliptical ? 'X ' : '';
   return inspectorHeading('wave', 'Gaussian source', 'Fundamental TEM₀₀ beam') + `<div class="fields">
@@ -306,6 +426,7 @@ function renderSource() {
 }
 
 function focalSummary(element) {
+  if (mirrorModel(element.type, state.mode) === 'reflecting') return `Reflecting surface · tilt ${fmt(element.incidenceDeg)}°`;
   if (!hasFocalLength(element)) return '';
   const label = (axis) => {
     const f = focalLength(state.system, element, axis);
@@ -316,13 +437,14 @@ function focalSummary(element) {
 }
 
 function ensureSecondAxis(element) {
+  if (mirrorModel(element.type)) return;
   for (const key of axisFields) {
     if (Number.isFinite(element[key])) element[key + 'Y'] ??= element[key];
   }
 }
 
 function renderElement() {
-  const element = state.system.elements.find((optic) => optic.id === state.selectedId);
+  const element = state.system.elements.find((optic) => optic.id === state.selectedId && !isMediumChange(optic.type) && availableInMode(optic.type));
   if (!element) return '<p class="help">Select an optic in the bench or element list to edit its prescription.</p>';
   const type = catalog[element.type];
   const dual = state.system.source.elliptical;
@@ -330,10 +452,23 @@ function renderElement() {
   const heading = inspectorHeading(type.icon, type.name, type.description);
   const position = inputField('z', element.z, 'element');
   const remove = `<div><button class="button" data-remove="${element.id}">${icon('trash', 14)} Delete element</button></div>`;
-  if (!Object.hasOwn(element, 'diameter')) {
-    return heading + `<div class="fields"><div class="field-grid">${position}
-      ${Object.keys(type.defaults).map((key) => inputField(key, element[key], 'element')).join('')}</div>
-      <p class="help">The downstream index persists until the next index change.</p>${remove}</div>`;
+  const mirror = mirrorModel(element.type, state.mode);
+  if (mirror) {
+    const reflecting = mirror === 'reflecting';
+    const focus = (axis) => {
+      const length = focalLength(state.system, element, axis);
+      return inputField('efl' + axis, fieldValue(length), 'element', {
+        label: axis === 'X' ? 'Tangential focal length' : 'Sagittal focal length', unit: 'mm',
+        extra: `${length === Infinity ? 'placeholder="∞"' : ''}${axis === 'Y' && !dual ? ' readonly' : ''}`,
+      });
+    };
+    return inspectorHeading(type.icon, type.name, reflecting ? 'Physical reflecting surface' : 'Forward thin-lens equivalent') + `<div class="fields"><div class="field-grid">${position}
+      ${inputField('incidenceDeg', element.incidenceDeg, 'element', { label: reflecting ? 'Surface tilt' : 'Angle of incidence', extra: 'min="-89.9" max="89.9"' })}
+      ${inputField('r1', element.r1, 'element', { label: 'Curvature radius', unit: 'mm' })}
+      ${inputField('diameter', element.diameter, 'element')}${reflecting ? '' : focus('X') + focus('Y')}
+      ${dual && element.r1Y != null ? inputField('r1Y', element.r1Y, 'element', { label: 'Sagittal curvature radius', unit: 'mm' }) : ''}
+      ${dual && element.diameterY != null ? inputField('diameterY', element.diameterY, 'element', { label: 'Sagittal clear diameter', unit: 'mm' }) : ''}</div>
+      <p class="help">${reflecting ? 'Tilt is measured from the bench axis to the surface normal. For a concave reflector, use a positive radius when illuminated from the right and a negative radius when illuminated from the left.' : 'The bench follows the unfolded path. A negative radius gives a concave mirror. X is tangential and Y is sagittal. Enable both axes in Source to see the astigmatism.'}</p>${remove}</div>`;
   }
 
   const focalFields = hasFocalLength(element) ? axes.map((axis) => inputField('efl' + axis, fieldValue(focalLength(state.system, element, axis)), 'element', {
@@ -352,9 +487,10 @@ function renderElement() {
     + inputField('n', fieldValue(materialIndex(element, state.system.source.wavelengthNm)), 'element',
       { extra: material === 'custom' ? '' : 'readonly' })
     + inputField('thickness', element.thickness, 'element') : '';
-  const shapeFields = Object.keys(type.defaults)
-    .filter((key) => ['r1', 'r2', 'k1', 'k2', 'a4', 'a6'].includes(key) && element.type !== 'window')
-    .map(axisInput).join('');
+  const shapeKeys = Object.keys(type.defaults)
+    .filter((key) => ['r1', 'r2', 'k1', 'k2', 'a4', 'a6'].includes(key) && element.type !== 'window');
+  if (element.type === 'asphere') shapeKeys.push('a4Rear', 'a6Rear');
+  const shapeFields = shapeKeys.map(axisInput).join('');
   const hold = isGlass && hasFocalLength(element) ? dropdown('When setting focal length', 'radius-hold', [
     ['shape', 'Preserve curvature ratio'], ['front', 'Hold front radius'], ['rear', 'Hold rear radius'],
   ], element.radiusHold ?? 'shape') : '';
@@ -368,6 +504,7 @@ function renderElement() {
         ${shapeFields ? '<p class="help">Radius 0 is planar. Positive radii have their centers toward +z.</p>' : ''}
       </div>
     </details>
+    ${state.mode === 'ray' && canFlip(element) ? '<div><button class="button" data-action="flip-lens">Flip lens front to back</button></div>' : ''}
     ${remove}</div>`;
 }
 
@@ -387,14 +524,58 @@ function syncElementFields(element) {
   }
 }
 
-function renderMedium() {
-  $('medium-content').innerHTML = `<div class="fields">
+function renderEnvironmentList(changes) {
+  return changes.map((element, index) => {
+    const color = regionColor(element, index);
+    const type = catalog[element.type];
+    const selected = state.selectedId === element.id;
+    const description = element.type === 'boundary' ? `n = ${fmt(element.nEnd, 6)}` :
+      element.indexProfile === 'custom' ? 'Custom n(z)' : `Linear to n = ${fmt(element.nEnd, 6)}`;
+    return `<button class="optic-link environment-link${selected ? ' active' : ''}" data-select="${element.id}" aria-pressed="${selected}">
+      <i class="medium-swatch" style="background:${color}"></i>
+        <span><strong>${type.name}</strong><small>${description}</small></span><span class="optic-position">${fmt(element.z, 3)} mm</span>
+    </button>`;
+  }).join('');
+}
+
+function renderEnvironment() {
+  const changes = environmentChanges();
+  const selected = changes.findIndex(({ id }) => id === state.selectedId);
+  const element = changes[selected];
+  const gradient = element?.type === 'gradient';
+  const custom = gradient && element.indexProfile === 'custom';
+  const editor = element ? `<div class="fields environment-editor">
+    <h4>${catalog[element.type].name}</h4>
+    <div class="field-grid">${inputField('z', element.z, 'region')}
+      ${inputField('color', regionColor(element, selected), 'region', { label: 'Region color', type: 'color' })}
+      ${inputField('opacity', element.opacity == null ? '' : fmt(100 * element.opacity), 'region',
+        { label: 'Region opacity', unit: '%', extra: 'min="0" max="100" placeholder="Default"' })}
+      ${gradient ? inputField('gradientLength', element.gradientLength, 'region') : ''}
+      ${custom ? '' : inputField('nEnd', element.nEnd, 'region')}
+    </div>
+    ${gradient ? dropdown('Refractive index control', 'index-profile', [['linear', 'Linear ramp'], ['custom', 'Advanced · custom function']], custom ? 'custom' : 'linear') : ''}
+    ${custom ? `${inputField('indexExpression', element.indexExpression, 'region', { label: 'Refractive index n(z)', type: 'text', extra: 'maxlength="200" spellcheck="false" aria-describedby="index-help"' })}
+      <p class="help" id="index-help">Use z in mm, u from 0 to 1 across the gradient, and n0 for the upstream index. Use +, −, *, /, ^, parentheses, sqrt, abs, sin, cos, tan, exp, log, pi and e.</p>` : ''}
+    <div><button class="button" data-remove="${element.id}">${icon('trash', 14)} Delete index change</button></div>
+  </div>` : '';
+  return inspectorHeading('globe', 'Environment', 'Axial refractive index and region shading') + `<div class="fields">
     <div class="field-grid">
       ${inputField('mediumN', state.system.mediumN, 'medium')}
       ${inputField('endZ', state.system.endZ, 'medium')}
+      ${inputField('mediumOpacity', Number((100 * state.system.mediumOpacity).toPrecision(8)), 'medium',
+        { label: 'Default region opacity', unit: '%', extra: 'min="0" max="100"' })}
     </div>
-    <p class="help">Add an index boundary or gradient to model changes along the bench.</p>
-    <div><button class="button" data-action="media-catalog">${icon('plus', 14)} Add index change</button></div>
+    <div class="environment-list" id="environment-list">${renderEnvironmentList(changes)}</div>
+    <div><button class="button" data-action="media-catalog">${icon('plus', 14)} Add index change</button></div>${editor}
+  </div>`;
+}
+
+function renderDisplay() {
+  const options = [['names', 'Element and boundary names'], ['focalLengths', 'Element focal lengths'],
+    ['waist', state.mode === 'gaussian' ? 'Beam waist markers' : 'Ray focus markers'],
+    ...(state.mode === 'gaussian' ? [['rayleigh', 'Rayleigh range labels']] : []), ['regions', 'Shaded index regions']];
+  return inspectorHeading('sliders', 'Bench display', 'Choose what appears on the optical bench') + `<div class="fields">
+    ${options.map(([key, label]) => `<label class="display-option"><input type="checkbox" data-display="${key}"${state.system.display[key] ? ' checked' : ''}>${label}</label>`).join('')}
   </div>`;
 }
 
@@ -402,12 +583,14 @@ function fitOptions() {
   const sources = state.mode === 'gaussian'
     ? [['z', 'Launch position'], ['waistX', 'Waist X radius'], ['waistPositionX', 'Waist X position'],
       ...(state.system.source.elliptical ? [['waistY', 'Waist Y radius'], ['waistPositionY', 'Waist Y position']] : [])]
-    : [['z', 'Launch position'], ['y', 'Source height'], ['halfAngleDeg', 'Launch half-angle']];
+    : [['z', 'Launch position'], ['y', 'Source height'], ...(state.system.source.fullCircle ? [] : [['halfAngleDeg', 'Launch half-angle']])];
   return [
     ...sources.map(([field, label]) => ({ id: 'source', field, label: `Source · ${label}` })),
-    ...[...state.system.elements].sort((a, b) => a.z - b.z).map((optic) => ({
-      id: optic.id, field: 'z', label: `${catalog[optic.type].name} · ${fmt(optic.z, 1)} mm`,
-    })),
+    ...state.system.elements.filter(({ type }) => availableInMode(type)).sort((a, b) => a.z - b.z).map((optic) => {
+      const medium = isMediumChange(optic.type);
+      return { id: optic.id, field: 'z', medium,
+        label: `${medium ? 'Environment · ' : ''}${optic.name || catalog[optic.type].name} · ${fmt(optic.z, 3)} mm` };
+    }),
   ];
 }
 
@@ -420,9 +603,11 @@ function defaultBounds({ id, field }) {
   return { min: Math.round(value - 60), max: Math.round(value + 60) };
 }
 
-function addVariable(preferElement = false) {
+function addVariable(preferSelected = false) {
   const options = fitOptions().filter((option) => !state.variables.some((variable) => variable.id === option.id && variable.field === option.field));
-  const option = (preferElement ? options.findLast(({ id }) => id === state.selectedId) ?? options.findLast(({ id }) => id !== 'source') : null) ?? options[0];
+  const optics = options.filter(({ id, medium }) => id !== 'source' && !medium);
+  const preferred = preferSelected ? options.find(({ id }) => id === state.selectedId) ?? optics.at(-1) : null;
+  const option = preferred ?? optics[0] ?? options.find(({ medium }) => medium) ?? options[0];
   if (option) state.variables.push({ id: option.id, field: option.field, ...defaultBounds(option) });
 }
 
@@ -443,10 +628,16 @@ function targetFields() {
 
 function renderFit() {
   const options = fitOptions();
+  const { fitMessage } = state;
+  const gaussian = state.mode === 'gaussian';
   const adjustments = state.variables.map((variable, index) => {
     const unit = fieldSpec[variable.field]?.[1] ?? '';
+    const available = options.filter(({ id, field }) => !state.variables.some((other) =>
+      other !== variable && other.id === id && other.field === field));
+    const medium = options.find(({ id }) => id === variable.id)?.medium;
+    const label = variable.id === 'source' ? 'Source setting' : medium ? 'Movable index change' : 'Movable optic';
     return `<div class="fit-variable">
-      <div class="fit-variable-top">${dropdown('Adjust', `fit-owner-${index}`, options.map(({ id, field, label }) => [`${id}:${field}`, label]), `${variable.id}:${variable.field}`)}
+      <div class="fit-variable-top">${dropdown(label, `fit-owner-${index}`, available.map(({ id, field, label }) => [`${id}:${field}`, label]), `${variable.id}:${variable.field}`)}
       <button class="icon-button" aria-label="Remove adjustment" data-remove-variable="${index}">${icon('close', 14)}</button></div>
       <div class="field-grid">${inputField('min', variable.min, 'bound', { label: 'Minimum', unit, extra: `data-index="${index}"` })}
       ${inputField('max', variable.max, 'bound', { label: 'Maximum', unit, extra: `data-index="${index}"` })}</div>
@@ -455,27 +646,30 @@ function renderFit() {
   return inspectorHeading('target', 'Fit to targets', 'Bounded position and source optimization') + `<div class="fields">
     <div class="field-grid">${targetFields().map(([key, label, unit]) => inputField(key, state.targets[key], 'target',
       { label, unit, extra: 'placeholder="Optional"' })).join('')}</div>
-    <p class="help">Enter one or more targets and choose which parameters may move.</p>
-    ${adjustments}
+    ${gaussian ? `${inputField('overlap', state.targets.overlap, 'target', { label: 'Minimum waist area overlap', unit: '%', extra: 'min="0" max="100" aria-describedby="fit-area-help"' })}
+    <p class="help" id="fit-area-help">Area overlap is the shared waist area divided by the combined area. Each entered waist position must match within ${FIT_POSITION_TOLERANCE_MM * 1000} µm.</p>` : ''}
+    <fieldset class="fit-adjustments"><legend>Fitting adjustments</legend>
+      ${adjustments || '<p class="help">Add an optic or source setting to vary during the fit.</p>'}
+      <div><button class="button" data-action="add-variable"${state.variables.length >= options.length ? ' disabled' : ''}>${icon('plus', 14)} Add adjustment</button></div>
+    </fieldset>
     <div class="fit-actions">
-      <button class="button" data-action="add-variable"${state.variables.length >= Math.min(options.length, 6) ? ' disabled' : ''}>${icon('plus', 14)} Add adjustment</button>
       <button class="button primary" data-action="run-fit"${state.fitWorker ? ' disabled' : ''}>${icon('target', 14)} ${state.fitWorker ? 'Fitting…' : 'Run fit'}</button>
     </div>
-    ${state.fitMessage ? `<div class="fit-status" role="status">${state.fitMessage}</div>` : ''}
-    ${state.candidate ? '<div><button class="button" data-action="apply-fit">Apply best fit</button></div>' : ''}
+    ${fitMessage ? `<div class="fit-status${fitMessage.error ? ' fit-error' : ''}" role="${fitMessage.error ? 'alert' : 'status'}">
+      <strong>${safe(fitMessage.text)}</strong>${fitMessage.details?.length ? `<ul>${fitMessage.details.map((line) => `<li>${safe(line)}</li>`).join('')}</ul>` : ''}
+    </div>` : ''}
   </div>`;
 }
 
 function renderInspector() {
-  for (const tab of ['source', 'element', 'fit']) $('tab-' + tab).setAttribute('aria-pressed', tab === state.tab);
-  const render = { source: renderSource, element: renderElement, fit: renderFit };
+  for (const tab of inspectorTabs) $('tab-' + tab).setAttribute('aria-pressed', tab === state.tab);
+  const render = { source: renderSource, element: renderElement, fit: renderFit, environment: renderEnvironment, display: renderDisplay };
   $('inspector-content').innerHTML = render[state.tab]();
 }
 
 function refresh() {
   updateModeHeader();
   renderInspector();
-  renderMedium();
   renderOpticList();
   redraw();
 }
@@ -483,7 +677,8 @@ function refresh() {
 const catalogDialog = $('optic-catalog');
 
 function openCatalog(mediaOnly = false) {
-  const entries = Object.entries(catalog).filter(([type]) => !mediaOnly || ['boundary', 'gradient'].includes(type));
+  const entries = Object.entries(catalog).filter(([type, entry]) => !entry.legacy && availableInMode(type) && isMediumChange(type) === mediaOnly);
+  $('catalog-title').textContent = mediaOnly ? 'Add index change' : 'Add optical element';
   $('catalog-items').innerHTML = entries.map(([type, entry]) => `<button class="catalog-choice" data-add="${type}">
     ${opticIcon(type)}<span><strong>${entry.name}</strong><small>${entry.description}</small></span></button>`).join('');
   catalogDialog.showModal();
@@ -491,18 +686,21 @@ function openCatalog(mediaOnly = false) {
 
 function addOptic(type) {
   const entry = catalog[type];
-  if (!entry || state.system.elements.length >= 200) {
+  if (!entry || entry.legacy || !availableInMode(type)) return;
+  if (state.system.elements.length >= 200) {
     showToast('A bench can hold up to 200 optical elements.');
     return;
   }
   const { elements, source, endZ } = state.system;
-  const last = elements.reduce((edge, optic) => Math.max(edge, optic.z + (optic.thickness ?? optic.gradientLength ?? 0)), source.z);
+  const last = elements.filter(({ type }) => availableInMode(type))
+    .reduce((edge, optic) => Math.max(edge, optic.z + (optic.thickness ?? optic.gradientLength ?? 0)), source.z);
   const z = last + Math.max(5, Math.min(45, (endZ - source.z) / 8));
   if (z + (entry.defaults.thickness ?? entry.defaults.gradientLength ?? 0) >= endZ) {
     state.system.endZ = z + (entry.defaults.thickness ?? entry.defaults.gradientLength ?? 0) + 60;
   }
   const id = 'optic-' + (crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const element = { type, z, id, ...entry.defaults };
+  if (isMediumChange(type)) element.color = regionColor(element, environmentChanges().length);
   if (refractiveTypes.includes(type)) {
     const material = type === 'window' ? 'uvfs' : 'nbk7';
     if (materialIndex({ material }, source.wavelengthNm) !== null) element.material = material;
@@ -510,7 +708,7 @@ function addOptic(type) {
   if (source.elliptical) ensureSecondAxis(element);
   elements.push(element);
   state.selectedId = id;
-  state.tab = 'element';
+  state.tab = isMediumChange(type) ? 'environment' : 'element';
   clearFit();
   catalogDialog.close();
   refresh();
@@ -533,6 +731,13 @@ function editPrescription(field, group) {
     value = lightSpeed / value;
   }
   if (key === 'waistX' || key === 'waistY') value *= 1e-3;
+  if (key === 'mediumOpacity' || key === 'opacity') value /= 100;
+  if (key === 'opacity' && field.value === '' && !field.validity.badInput) {
+    delete owner.opacity;
+    field.removeAttribute('aria-invalid');
+    redraw();
+    return;
+  }
   if (!numericField(key, value)) {
     invalid(field, 'Enter a finite value within the permitted range.');
     return;
@@ -549,16 +754,42 @@ function editPrescription(field, group) {
     for (const [radius, setting] of Object.entries(prescription)) owner[radius + (axis === 'Y' ? 'Y' : '')] = setting;
   } else owner[key] = value;
   field.removeAttribute('aria-invalid');
+  if (key === 'mediumOpacity' || key === 'opacity') {
+    redraw();
+    return;
+  }
   clearFit();
   if (state.tab === 'fit') renderInspector();
-  if (group === 'element') syncElementFields(owner);
-  if (group === 'element' || key === 'wavelengthNm' || key === 'mediumN') renderOpticList();
-  if (group === 'medium' && state.tab === 'element') {
-    const selected = state.system.elements.find((optic) => optic.id === state.selectedId);
-    if (selected) syncElementFields(selected);
+  if (group === 'element') {
+    if (mirrorModel(owner.type) === 'steering' && key === 'eflY' && !document.querySelector('[data-element="r1Y"]')) renderInspector();
+    else syncElementFields(owner);
   }
+  if (group === 'region') $('environment-list').innerHTML = renderEnvironmentList(environmentChanges());
+  if (['element', 'region'].includes(group) || key === 'wavelengthNm' || key === 'mediumN') renderOpticList();
   redraw();
   if (key === 'endZ') bench.reset();
+}
+
+function upstreamIndex(element) {
+  const region = (state.result?.regions ?? []).findLast(({ id, start, n }) =>
+    id !== element.id && start <= element.z && Number.isFinite(n));
+  return region?.n ?? state.system.mediumN;
+}
+
+function setIndexProfile(field, element, indexProfile, indexExpression) {
+  const candidate = { ...element, indexProfile, indexExpression };
+  try {
+    axialProfile(candidate, element.z, element.z + element.gradientLength, upstreamIndex(element));
+  } catch (error) {
+    invalid(field, error.message);
+    if (field.tagName === 'SELECT') field.value = element.indexProfile ?? 'linear';
+    return;
+  }
+  Object.assign(element, { indexProfile, indexExpression });
+  clearFit();
+  renderOpticList();
+  redraw();
+  renderInspector();
 }
 
 function convertFitUnit(key, value) {
@@ -574,11 +805,10 @@ function dismissFitResult() {
     run.innerHTML = `${icon('target', 14)} Run fit`;
   }
   $('inspector-content').querySelector('.fit-status')?.remove();
-  $('inspector-content').querySelector('[data-action="apply-fit"]')?.parentElement.remove();
 }
 
 function fitFailure(message) {
-  state.fitMessage = safe(message);
+  state.fitMessage = { text: message, error: true };
   renderInspector();
 }
 
@@ -594,6 +824,11 @@ function runFit() {
     targets[key] = value;
   }
   if (!Object.keys(targets).length) return fitFailure('Enter at least one target.');
+  const gaussian = state.mode === 'gaussian';
+  const minimumAreaOverlap = Number(state.targets.overlap) / 100;
+  if (gaussian && (state.targets.overlap === '' || !Number.isFinite(minimumAreaOverlap) || minimumAreaOverlap < 0 || minimumAreaOverlap > 1)) {
+    return fitFailure('Enter a minimum waist area overlap between 0% and 100%.');
+  }
   const variables = state.variables.map(({ id, field, min, max }) => ({
     id, field,
     min: min === '' ? NaN : convertFitUnit(field, Number(min)),
@@ -607,26 +842,62 @@ function runFit() {
     return fitFailure('Choose a different parameter for each adjustment.');
   }
   clearFit();
-  const worker = new Worker(new URL('./fit-worker.mjs', import.meta.url), { type: 'module' });
+  let worker;
+  try {
+    worker = new Worker(new URL('./fit-worker.mjs', import.meta.url), { type: 'module' });
+  } catch {
+    return fitFailure('The fit could not start.');
+  }
   state.fitWorker = worker;
   const finish = (fit, error) => {
     if (state.fitWorker !== worker) return;
     clearFit();
-    if (error) state.fitMessage = 'Fitting failed for this prescription.';
-    else if (!Number.isFinite(fit.score)) state.fitMessage = 'No valid result was found within these bounds.';
+    if (error) state.fitMessage = { text: 'Fitting failed for this prescription.', error: true };
     else {
-      state.candidate = fit.model;
-      const achieved = labels.filter(([key]) => Object.hasOwn(targets, key)).map(([key, label, unit]) => {
-        const value = fit.output[key] * (key.startsWith('waist') ? 1000 : 1);
-        return `${label} ${fmt(value, 5)} ${unit}`;
-      });
-      state.fitMessage = `Relative residual ${fmt(100 * fit.score, 4)}% · ${fit.iterations} evaluations<br>${achieved.join(' · ')}`;
+      const details = [];
+      if (Number.isFinite(fit.score)) {
+        if (!gaussian) details.push(`Relative residual ${fmt(100 * fit.score, 4)}%`);
+        if (fit.areaOverlap !== null) details.push(`Waist area overlap ${fmt(100 * fit.areaOverlap, 4)}% (minimum ${fmt(100 * minimumAreaOverlap, 4)}%)`);
+        if (Object.hasOwn(targets, 'positionX') || Object.hasOwn(targets, 'positionY')) {
+          details.push(`Largest waist position error ${fmt(fit.positionError * 1000, 4)} µm`);
+        }
+        for (const [key, label, unit] of labels) {
+          if (!Object.hasOwn(targets, key)) continue;
+          const value = fit.output[key] * (key.startsWith('waist') ? 1000 : 1);
+          details.push(`${label} ${fmt(value, 5)}${unit ? ` ${unit}` : ''}`);
+        }
+        if (gaussian) {
+          for (const axis of ['X', 'Y']) {
+            const radius = targets['waist' + axis];
+            if (!Number.isFinite(radius) && !Object.hasOwn(targets, 'position' + axis)) continue;
+            const axisLabel = state.system.source.elliptical ? `${axis} ` : '';
+            const targetRange = Math.PI * radius ** 2 * fit.output.n / (state.system.source.wavelengthNm * 1e-6);
+            const target = Number.isFinite(targetRange) ? ` (target ${fmt(targetRange, 5)} mm)` : '';
+            details.push(`${axisLabel}Rayleigh range ${fmt(fit.output['rayleigh' + axis], 5)} mm${target}`);
+          }
+        }
+      }
+      const failure = gaussian
+        ? 'The selected fitting adjustments cannot achieve the target waist within the specified limits.'
+        : 'No valid ray fit was found within these bounds.';
+      state.fitMessage = { text: fit.achieved ? 'Fit applied to the optical bench.' : failure, details, error: !fit.achieved };
+      if (fit.achieved) {
+        for (const { id, field } of variables) {
+          const current = id === 'source' ? state.system.source : state.system.elements.find((element) => element.id === id);
+          const fitted = id === 'source' ? fit.model.source : fit.model.elements.find((element) => element.id === id);
+          current[field] = fitted[field];
+        }
+        renderOpticList();
+        redraw();
+        bench.reset();
+      }
     }
-    if (state.tab === 'fit') renderInspector();
+    if (state.tab === 'fit' || fit?.achieved) renderInspector();
   };
   worker.onmessage = ({ data }) => finish(data.fit, data.error);
   worker.onerror = () => finish(null, true);
-  worker.postMessage({ system: state.system, options: { mode: state.mode, targets, variables } });
+  worker.onmessageerror = () => finish(null, true);
+  worker.postMessage({ system: state.system, options: { mode: state.mode, targets, variables, minimumAreaOverlap } });
   renderInspector();
 }
 
@@ -650,6 +921,7 @@ $('project-file').addEventListener('change', async (event) => {
     state.system = readProject(JSON.parse(await file.text()));
     if (state.system.source.elliptical) state.system.elements.forEach(ensureSecondAxis);
     state.expandedOptics.clear();
+    state.compareLensId = null;
     state.selectedId = null;
     state.tab = 'source';
     state.variables = [];
@@ -664,8 +936,33 @@ $('project-file').addEventListener('change', async (event) => {
 
 document.addEventListener('change', ({ target }) => {
   const data = target.dataset;
-  if (data.source || data.element || data.medium) {
-    const group = data.source ? 'source' : data.element ? 'element' : 'medium';
+  if (data.display) {
+    state.system.display[data.display] = target.checked;
+    redraw();
+  } else if (data.action === 'ray-emission' || data.action === 'ray-image-path') {
+    if (data.action === 'ray-emission') {
+      state.system.source.fullCircle = target.value === 'full';
+      if (state.system.source.fullCircle) state.variables = state.variables.filter(({ field }) => field !== 'halfAngleDeg');
+    } else state.system.source.rayImagePath = target.value;
+    clearFit();
+    renderInspector();
+    redraw();
+    bench.reset();
+  } else if (data.region === 'color' || data.region === 'indexExpression' || data.action === 'index-profile') {
+    const element = state.system.elements.find(({ id }) => id === state.selectedId);
+    if (!element) return;
+    if (data.region === 'color') {
+      if (!validRegionColor(target.value)) return;
+      element.color = target.value;
+      $('environment-list').innerHTML = renderEnvironmentList(environmentChanges());
+      redraw();
+    } else {
+      const profile = data.action === 'index-profile' ? target.value : 'custom';
+      const expression = data.region === 'indexExpression' ? target.value.trim() : element.indexExpression ?? DEFAULT_INDEX_EXPRESSION;
+      setIndexProfile(target, element, profile, expression);
+    }
+  } else if (data.source || data.element || data.medium || data.region) {
+    const group = ['source', 'element', 'medium', 'region'].find((name) => data[name]);
     editPrescription(target, group);
   } else if (data.action === 'spectrum') {
     state.spectrum = target.value;
@@ -696,6 +993,7 @@ document.addEventListener('change', ({ target }) => {
     state.variables[index] = { id, field, ...defaultBounds({ id, field }) };
     clearFit();
     renderInspector();
+    redraw();
   }
 });
 
@@ -727,28 +1025,45 @@ $('inspector-content').addEventListener('click', (event) => {
   const clicked = event.target.closest('button');
   if (!clicked) return;
   if (clicked.dataset.remove) removeOptic(clicked.dataset.remove);
+  if (clicked.dataset.select) selectOptic(clicked.dataset.select);
+  if (clicked.dataset.action === 'media-catalog') openCatalog(true);
+  if (clicked.dataset.action === 'flip-lens') {
+    const index = state.system.elements.findIndex(({ id }) => id === state.selectedId);
+    const element = state.system.elements[index];
+    if (canFlip(element)) {
+      state.system.elements[index] = flipLens(element);
+      clearFit();
+      refresh();
+    }
+  }
   if (clicked.dataset.removeVariable !== undefined) {
     state.variables.splice(Number(clicked.dataset.removeVariable), 1);
     clearFit();
     renderInspector();
+    redraw();
   }
   if (clicked.dataset.action === 'add-variable') {
     addVariable();
     clearFit();
     renderInspector();
+    redraw();
   }
   if (clicked.dataset.action === 'run-fit') runFit();
-  if (clicked.dataset.action === 'apply-fit' && state.candidate) {
-    state.system = state.candidate;
-    clearFit();
-    refresh();
-    bench.reset();
-    showToast('Fitted prescription applied.');
-  }
 });
 
-$('medium-content').addEventListener('click', (event) => {
-  if (event.target.closest('[data-action="media-catalog"]')) openCatalog(true);
+$('aberration-panel').addEventListener('toggle', renderAberrations);
+$('aberration-content').addEventListener('click', (event) => {
+  if (!event.target.closest('[data-action="compare-flipped"]')) return;
+  state.compareLensId = state.compareLensId === state.selectedId ? null : state.selectedId;
+  renderAberrations();
+  $('aberration-content').querySelector('[data-action="compare-flipped"]')?.focus();
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Delete' || event.repeat || event.defaultPrevented || !state.selectedId || catalogDialog.open) return;
+  if (event.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+  event.preventDefault();
+  removeOptic(state.selectedId);
 });
 
 $('catalog-items').addEventListener('click', (event) => {
@@ -756,7 +1071,7 @@ $('catalog-items').addEventListener('click', (event) => {
   if (button) addOptic(button.dataset.add);
 });
 
-for (const tab of ['source', 'element', 'fit']) $('tab-' + tab).onclick = () => setTab(tab);
+for (const tab of inspectorTabs) $('tab-' + tab).onclick = () => setTab(tab);
 $('mode-gaussian').onclick = () => setMode('gaussian');
 $('mode-ray').onclick = () => setMode('ray');
 $('open-project').onclick = () => $('project-file').click();

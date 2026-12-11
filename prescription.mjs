@@ -1,3 +1,5 @@
+import { axialProfile, isMediumChange } from './medium.mjs';
+
 export const materials = {
   custom: { label: 'Custom index' },
   nbk7: { label: 'N-BK7 (Schott)', range: [300, 2500], b: [1.03961212, .231792344, 1.01046945], c: [.00600069867, .0200179144, 103.560653] },
@@ -6,8 +8,16 @@ export const materials = {
   caf2: { label: 'Calcium fluoride (CaF₂)', range: [230, 9700], b: [.5675888, .4710914, 3.8484723], c: [.050263605 ** 2, .1003909 ** 2, 34.649040 ** 2] },
 };
 
-export const axisFields = ['diameter', 'r1', 'r2', 'k1', 'k2', 'a4', 'a6', 'focalLength'];
+export const axisFields = ['diameter', 'r1', 'r2', 'k1', 'k2', 'a4', 'a6', 'a4Rear', 'a6Rear', 'focalLength'];
 export const refractiveTypes = ['lens', 'planoConvex', 'biConvex', 'asphere', 'window'];
+
+export function mirrorModel(type, mode) {
+  if (type === 'steeringMirror') return 'steering';
+  if (type === 'reflectingMirror') return 'reflecting';
+  // Version 1 projects used one curve for both models.
+  if (type === 'mirror') return mode === 'ray' ? 'reflecting' : 'steering';
+  return null;
+}
 
 export function materialIndex(element, wavelengthNm) {
   const material = materials[element.material];
@@ -28,18 +38,25 @@ export function axisPrescription(element, axis) {
 }
 
 export function hasFocalLength(element) {
-  return ['thinLens', 'mirror'].includes(element.type) ||
+  return element.type === 'thinLens' || mirrorModel(element.type, 'gaussian') === 'steering' ||
     (refractiveTypes.includes(element.type) && element.type !== 'window');
 }
 
 function ambientIndex(system, element) {
-  const regions = system.elements.filter(({ type }) => type === 'boundary' || type === 'gradient')
+  const regions = system.elements.filter(({ type }) => isMediumChange(type))
     .sort((a, b) => a.z - b.z);
   let index = system.mediumN;
   for (const region of regions) {
     const end = region.z + (region.type === 'gradient' ? region.gradientLength : 0);
     if (end > element.z) break;
-    index = region.nEnd;
+    if (region.type === 'boundary') index = region.n ?? region.nEnd ?? index;
+    else {
+      try {
+        index = axialProfile(region, region.z, end, index).at(-1);
+      } catch {
+        // The simulation reports invalid profiles and skips the region.
+      }
+    }
   }
   return index;
 }
@@ -55,14 +72,48 @@ function lensParameters(system, element, axis) {
 }
 
 export function focalLength(system, element, axis = 'X') {
+  if (mirrorModel(element.type, 'gaussian') === 'steering') return mirrorFocalLength(element, axis);
   const prescription = axisPrescription(element, axis);
   if (element.type === 'thinLens') return prescription.focalLength;
-  if (element.type === 'mirror') return prescription.r1 ? -prescription.r1 / 2 : Infinity;
   if (!hasFocalLength(element)) return null;
   const { glass, ambient, first, second, reducedThickness } = lensParameters(system, element, axis);
   if (glass === null) return null;
   const power = first + second - reducedThickness * first * second;
   return Math.abs(power) < 1e-14 ? Infinity : ambient / power;
+}
+
+export function mirrorProjection(element) {
+  return Math.cos((element.incidenceDeg ?? 0) * Math.PI / 180);
+}
+
+function mirrorFactor(element, axis) {
+  const cosine = mirrorProjection(element);
+  return axis === 'Y' ? 1 / cosine : cosine;
+}
+
+export function mirrorFocalLength(element, axis) {
+  const prescription = axisPrescription(element, axis);
+  const radius = prescription.r1 ?? -2 * (prescription.focalLength ?? 0);
+  return radius ? -radius / 2 * mirrorFactor(element, axis) : Infinity;
+}
+
+export function flipLens(element) {
+  const flipped = { ...element };
+  const surfaces = [['r1', 'r2', -1], ['k1', 'k2', 1], ['a4', 'a4Rear', -1], ['a6', 'a6Rear', -1]];
+  for (const [front, rear, sign] of surfaces) {
+    for (const suffix of ['', 'Y']) {
+      const a = element[front + suffix];
+      const b = element[rear + suffix];
+      if (a == null && b == null) continue;
+      if (suffix === 'Y' && b == null) delete flipped[front + suffix];
+      else flipped[front + suffix] = sign * (b ?? 0);
+      if (suffix === 'Y' && a == null) delete flipped[rear + suffix];
+      else flipped[rear + suffix] = sign * (a ?? 0);
+    }
+  }
+  if (element.radiusHold === 'front') flipped.radiusHold = 'rear';
+  if (element.radiusHold === 'rear') flipped.radiusHold = 'front';
+  return flipped;
 }
 
 function adjustPower(held, target, reducedThickness) {
@@ -73,7 +124,7 @@ function adjustPower(held, target, reducedThickness) {
 export function radiiForFocus(system, element, axis, focus) {
   if (!Number.isFinite(focus) || focus === 0 || !hasFocalLength(element)) return null;
   if (element.type === 'thinLens') return { focalLength: focus };
-  if (element.type === 'mirror') return { r1: -2 * focus };
+  if (mirrorModel(element.type, 'gaussian') === 'steering') return { r1: -2 * focus / mirrorFactor(element, axis) };
   const { glass, ambient, delta, first, second, reducedThickness } = lensParameters(system, element, axis);
   if (glass === null || Math.abs(delta) < 1e-12) return null;
   const target = ambient / focus;
