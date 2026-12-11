@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { FIT_POSITION_TOLERANCE_MM, fitSystem, simulateGaussian, surfaceSag, traceRays } from "./physics.mjs";
+import { FIT_POSITION_TOLERANCE_MM, fitSystem, simulateGaussian, surfaceSag, traceCollection3D, traceRays } from "./physics.mjs";
 import { flipLens } from "./prescription.mjs";
 
 function close(actual, expected, tolerance = 1e-8) {
@@ -288,7 +288,57 @@ test("focus and NA agree with the known ideal thin-lens ray slopes", () => {
   const imageSlope = Math.tan(angle) * (1 - 150 / 100);
   close(result.output.focusZ, 450);
   close(result.output.na, Math.sin(Math.atan(Math.abs(imageSlope))));
+  close(result.output.focusConeNA, result.output.na);
   close(result.output.rms, 0);
+});
+
+test("equal direct and reflected cones double collected solid angle without widening the focus cone", () => {
+  const halfAngle = 5 * Math.PI / 180;
+  const source = { halfAngleDeg: 5, rayCount: 31 };
+  const lens = { id: "lens", type: "thinLens", z: 120, focalLength: 50, diameter: 40 };
+  const mirror = { id: "rear", type: "reflectingMirror", z: -60, r1: 60, diameter: 120 * Math.sin(halfAngle) };
+  const direct = traceRays(model({ source, elements: [lens] })).output;
+  const combined = traceRays(model({ source, elements: [mirror, lens] })).output;
+  close(combined.focusZ, direct.focusZ);
+  close(combined.focusConeNA, direct.focusConeNA);
+  close(direct.collectedSolidAngle, 2 * Math.PI * (1 - Math.cos(halfAngle)));
+  close(combined.collectedSolidAngle, 2 * direct.collectedSolidAngle);
+  close(combined.sourceNAForward, combined.sourceNABackward);
+});
+
+test("the cone half-angle uses both marginal angles for an asymmetric image bundle", () => {
+  const lens = { type: "thinLens", z: 120, focalLength: 50, diameter: 40 };
+  const result = traceRays(model({ source: { y: 2, halfAngleDeg: 5, rayCount: 6 }, elements: [lens] }));
+  const directions = result.rays.filter(({ collected }) => collected).map(({ points }) => Math.atan(endSlope(points)));
+  const halfAngle = (Math.max(...directions) - Math.min(...directions)) / 2;
+  close(result.output.focusHalfAngleDeg, halfAngle * 180 / Math.PI);
+  close(result.output.focusConeNA, Math.sin(halfAngle));
+  assert.ok(result.output.focusConeNA < result.output.na);
+  assert.equal(result.output.collectedSolidAngle, undefined);
+});
+
+test("a ray-only aperture stop clips at its plane without changing the ideal image location", () => {
+  const lens = { id: "lens", type: "thinLens", z: 120, focalLength: 50, diameter: 40 };
+  const input = model({ source: { halfAngleDeg: 5, rayCount: 31 }, elements: [lens] });
+  const open = traceRays(input).output;
+  for (const z of [170, 240]) {
+    const stop = { id: 'stop', type: 'apertureStop', z, diameter: 4 };
+    const withStop = { ...input, elements: [lens, stop] };
+    const stopped = traceRays(withStop);
+    const blocked = stopped.rays.filter(({ status }) => status === 'blocked');
+    assert.ok(blocked.length > 0);
+    assert.equal(stopped.output.blockedByStops, blocked.length);
+    for (const { points, collected } of blocked) {
+      assert.equal(collected, false);
+      close(points.at(-1).z, z);
+      assert.ok(Math.abs(points.at(-1).y) > stop.diameter / 2);
+    }
+    assert.equal(stopped.imagePath, 'lens:+');
+    assert.ok(stopped.output.focusConeNA < open.focusConeNA);
+    assert.equal(stopped.output.virtual, false);
+    close(stopped.output.focusZ, open.focusZ);
+    assert.deepEqual(simulateGaussian(withStop), simulateGaussian(input));
+  }
 });
 
 test("fitting recovers a known target Gaussian waist and preserves the input", () => {
@@ -357,23 +407,74 @@ test("ellipse overlap accounts for crossing waist contours and both axial target
   assert.equal(fitSystem(input, { ...options, targets: { ...targets, positionY: 2.01 } }).achieved, false);
 });
 
-test("ray fitting recovers a known focus/NA pair and respects fixed bounds", () => {
-  const lens = { id: "lens", type: "thinLens", z: 120, focalLength: 50 };
-  const input = model({ elements: [lens] });
-  const targets = traceRays(model({ elements: [{ ...lens, z: 85 }] })).output;
-  const result = fitSystem(input, {
-    mode: "ray", targets,
-    variables: [{ id: "lens", field: "z", min: 65, max: 130 }],
-  });
-  close(result.model.elements[0].z, 85, 0.001);
-  close(result.output.focusZ, targets.focusZ, 0.001);
-  close(result.output.na, targets.na, 0.000001);
-  const constrained = fitSystem(input, {
-    mode: "ray", targets,
-    variables: [{ id: "lens", field: "z", min: 90, max: 100 }],
-  });
-  assert.equal(constrained.model.elements[0].z, 90);
-  assert.ok(constrained.score > 0.01);
+test('3D collection matches the solid angle of a circular detector and an equal rear cone', () => {
+  const source = { detectorZ: 200, detectorDiameter: 30, rayCount: 31 };
+  const input = model({ source });
+  const expected = (1 - 200 / Math.hypot(200, 15)) / 2;
+  const direct = traceCollection3D(input);
+  close(direct.output.collectionEfficiency, expected);
+  close(direct.output.rearEfficiency, 0);
+  const mirror = { id: 'rear', type: 'reflectingMirror', z: -60, r1: 60, diameter: 120 * Math.sin(Math.atan2(15, 200)) };
+  const reflected = traceCollection3D({ ...input, elements: [mirror] });
+  close(reflected.output.frontEfficiency, expected);
+  close(reflected.output.rearEfficiency, expected);
+  close(reflected.output.collectionEfficiency, 2 * expected);
+  assert.ok(reflected.rays3D.some((ray) => ray.collected && ray.launchedBackward && Math.abs(ray.points.at(-1).x) > 1));
+  assert.ok(reflected.rays.every((ray) => ray.points.every(({ x }) => x === 0)));
+});
+
+test('off-axis 3D collection agrees with a separate solid-angle integral over the detector disk', () => {
+  const distance = 200;
+  const radius = 15;
+  const offset = 100;
+  const radialSteps = 80;
+  const angularSteps = 100;
+  const dr = radius / radialSteps;
+  const da = 2 * Math.PI / angularSteps;
+  let expected = 0;
+  for (let i = 0; i < radialSteps; i++) {
+    const r = (i + .5) * dr;
+    for (let j = 0; j < angularSteps; j++) {
+      const azimuth = (j + .5) * da;
+      const length = Math.hypot(distance, r * Math.cos(azimuth) - offset, r * Math.sin(azimuth));
+      expected += distance * r * dr * da / (4 * Math.PI * length ** 3);
+    }
+  }
+  const result = traceCollection3D(model({ source: { y: offset, detectorZ: distance, detectorDiameter: 2 * radius, rayCount: 41 } }));
+  close(result.output.collectionEfficiency, expected, 3e-6);
+  assert.ok(result.rays3D.some((ray) => ray.collected && Math.abs(ray.points.at(-1).x) > 1));
+  assert.ok(result.rays3D.filter((ray) => ray.collected).every(({ points }) => {
+    const point = points.at(-1);
+    return point.z === distance && Math.hypot(point.y, point.x) <= radius + 1e-8;
+  }));
+});
+
+test('a circular stop limits the 3D collection cone', () => {
+  const stop = { id: 'stop', type: 'apertureStop', z: 100, diameter: 4 };
+  const result = traceCollection3D(model({ source: { detectorZ: 200, detectorDiameter: 30, rayCount: 31 }, elements: [stop] }));
+  close(result.output.collectionEfficiency, (1 - 100 / Math.hypot(100, 2)) / 2, 1e-7);
+  assert.ok(result.rays3D.some(({ status }) => status === 'blocked'));
+});
+
+test('ray optimization moves the mirror and lens to improve collection at a fixed detector', () => {
+  const elements = [{ id: 'rear', type: 'reflectingMirror', z: -46, r1: 60, diameter: 20 },
+    { id: 'lens', type: 'thinLens', z: 120, diameter: 40, focalLength: 50 },
+    { id: 'fixed', type: 'apertureStop', z: 175, diameter: 38 }];
+  const input = model({ elements, source: { detectorZ: 240, detectorDiameter: 6, rayCount: 31 } });
+  const result = fitSystem(input, { mode: 'ray', variables: [
+    { id: 'rear', field: 'z', min: -85, max: -20 }, { id: 'lens', field: 'z', min: 70, max: 150 },
+  ] });
+  assert.equal(result.achieved, true);
+  assert.equal(result.improved, true);
+  assert.ok(result.output.collectionEfficiency > 1.5 * result.baseline);
+  assert.ok(result.output.rearEfficiency > 0);
+  assert.notEqual(result.model.elements[0].z, -46);
+  assert.notEqual(result.model.elements[1].z, 120);
+  assert.ok(result.model.elements[0].z >= -85 && result.model.elements[0].z <= -20);
+  assert.ok(result.model.elements[1].z >= 70 && result.model.elements[1].z <= 150);
+  assert.equal(result.model.elements[2].z, 175);
+  assert.equal(result.model.source.detectorZ, 240);
+  close(traceCollection3D(result.model).output.collectionEfficiency, result.output.collectionEfficiency);
 });
 
 test("vignetted rays and geometrically invalid elements report their outcome", () => {

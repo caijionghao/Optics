@@ -60,11 +60,11 @@ export function surfaceSag(element, surfaceIndex, y) {
   return sag(surfaceParameters(element, surfaceIndex), y);
 }
 
-function buildBench(model, axis = "X", dual = false, rayMode = false) {
+function buildBench(model, axis = "X", dual = false, rayMode = false, axisymmetric = false) {
   const source = model.source ?? {};
   const z = number(source.z, 0);
   const elements = (model.elements ?? [])
-    .filter((element) => Number.isFinite(element.z) && (rayMode || element.type !== 'reflectingMirror'))
+    .filter((element) => Number.isFinite(element.z) && (rayMode || !['reflectingMirror', 'apertureStop'].includes(element.type)))
     .sort((a, b) => a.z - b.z);
   const right = Math.max(z + EPS, number(model.endZ, z + 500));
   const first = Math.min(z, elements[0]?.z ?? z);
@@ -75,7 +75,7 @@ function buildBench(model, axis = "X", dual = false, rayMode = false) {
   let n = positive(model.mediumN, 1);
 
   for (const original of elements) {
-    const element = axisPrescription(original, axis);
+    const element = original.type === 'apertureStop' ? original : axisPrescription(original, axis);
     const other = dual ? axisPrescription(original, "Y") : element;
     const kind = element.type;
     const mirror = mirrorModel(kind, rayMode ? 'ray' : 'gaussian');
@@ -113,7 +113,7 @@ function buildBench(model, axis = "X", dual = false, rayMode = false) {
         warnings.add(`${label} requires a positive curvature radius and was skipped.`);
         continue;
       }
-      const tilt = rearReflector ? 0 : number(element.incidenceDeg, 0) * Math.PI / 180;
+      const tilt = rearReflector || axisymmetric ? 0 : number(element.incidenceDeg, 0) * Math.PI / 180;
       event.cos = Math.cos(tilt);
       event.sin = Math.sin(tilt);
     } else if (mirror === 'steering') {
@@ -125,6 +125,11 @@ function buildBench(model, axis = "X", dual = false, rayMode = false) {
       event.focalLengthY = number(other.focalLength, 75);
       if (Math.min(Math.abs(event.focalLength), Math.abs(event.focalLengthY)) < EPS) {
         warnings.add(`${label} was skipped because its focal length is zero.`);
+        continue;
+      }
+    } else if (kind === "apertureStop") {
+      if (!Number.isFinite(element.diameter) || element.diameter <= 0) {
+        warnings.add('The aperture stop requires a positive clear diameter and was skipped.');
         continue;
       }
     } else if (kind === "boundary") {
@@ -344,6 +349,7 @@ function advanceToPlane(ray, z) {
   const distance = (z - ray.z) / ray.dz;
   if (distance < -EPS || !Number.isFinite(distance)) return false;
   ray.y += ray.dy * distance;
+  ray.x += ray.dx * distance;
   ray.z = z;
   return true;
 }
@@ -355,19 +361,31 @@ function apertureInterval(start, component, low, high) {
   return [Math.min(a, b), Math.max(a, b)];
 }
 
+function radialInterval(ray, radius) {
+  if (ray.x === 0 && ray.dx === 0) return apertureInterval(ray.y, ray.dy, -radius, radius);
+  const a = ray.dx ** 2 + ray.dy ** 2;
+  const b = ray.x * ray.dx + ray.y * ray.dy;
+  const c = ray.x ** 2 + ray.y ** 2 - radius ** 2;
+  if (a < EPS * EPS) return c <= 0 ? [-Infinity, Infinity] : [1, 0];
+  const discriminant = b * b - a * c;
+  if (discriminant < 0) return [1, 0];
+  const root = Math.sqrt(discriminant);
+  return [(-b - root) / a, (-b + root) / a];
+}
+
 function surfaceIntersection(ray, vertex, surface, radius) {
   // Each sag term is bounded in absolute value by its magnitude at the rim.
   const extent = Math.abs(sag({ ...surface, a4: 0, a6: 0 }, radius))
     + Math.abs(surface.a4) * radius ** 4 + Math.abs(surface.a6) * radius ** 6 + EPS;
   const [zMin, zMax] = apertureInterval(ray.z, ray.dz, vertex - extent, vertex + extent);
-  const [yMin, yMax] = apertureInterval(ray.y, ray.dy, -radius - EPS, radius + EPS);
+  const [yMin, yMax] = radialInterval(ray, radius + EPS);
   const start = Math.max(0, zMin, yMin);
   const end = Math.min(zMax, yMax);
   if (start > end || !Number.isFinite(end)) return null;
 
   const difference = (t) => {
-    const y = clamp(ray.y + ray.dy * t, -radius, radius);
-    return ray.z + ray.dz * t - vertex - sag(surface, y);
+    const r = Math.min(radius, Math.hypot(ray.y + ray.dy * t, ray.x + ray.dx * t));
+    return ray.z + ray.dz * t - vertex - sag(surface, r);
   };
   let previousT = start;
   let previousValue = difference(start);
@@ -400,22 +418,26 @@ function hitSurface(ray, vertex, surface, radius) {
   }
   ray.z += ray.dz * distance;
   ray.y += ray.dy * distance;
+  ray.x += ray.dx * distance;
   return true;
 }
 
 function refractRay(ray, surface, fromN, toN) {
-  const slope = surface ? sagSlope(surface, ray.y) : 0;
+  const radius = Math.hypot(ray.y, ray.x);
+  const slope = surface ? sagSlope(surface, radius) : 0;
   const norm = Math.hypot(1, slope);
-  const tangentZ = slope / norm;
-  const tangentY = 1 / norm;
   const normalZ = 1 / norm;
-  const normalY = -slope / norm;
-  const normal = ray.dz * normalZ + ray.dy * normalY;
-  const tangent = (ray.dz * tangentZ + ray.dy * tangentY) * fromN / toN;
-  if (Math.abs(tangent) >= 1) return false;
-  const newNormal = Math.sign(normal) * Math.sqrt(1 - tangent * tangent);
-  ray.dz = newNormal * normalZ + tangent * tangentZ;
-  ray.dy = newNormal * normalY + tangent * tangentY;
+  const radialNormal = radius ? -slope / (norm * radius) : 0;
+  const normalY = radialNormal * ray.y;
+  const normalX = radialNormal * ray.x;
+  const normal = ray.dz * normalZ + ray.dy * normalY + ray.dx * normalX;
+  const ratio = fromN / toN;
+  const tangentSquared = Math.max(0, 1 - normal * normal) * ratio * ratio;
+  if (tangentSquared >= 1) return false;
+  const correction = Math.sign(normal) * Math.sqrt(1 - tangentSquared) - ratio * normal;
+  ray.dz = ratio * ray.dz + correction * normalZ;
+  ray.dy = ratio * ray.dy + correction * normalY;
+  ray.dx = ratio * ray.dx + correction * normalX;
   return true;
 }
 
@@ -439,37 +461,46 @@ function mirrorHit(ray, event) {
     y: ray.y * cos - (ray.z - start) * sin,
     dz: ray.dz * cos + ray.dy * sin,
     dy: ray.dy * cos - ray.dz * sin,
+    x: ray.x, dx: ray.dx,
   };
   const distance = surfaceIntersection(local, 0, front, radius);
   if (distance == null) return null;
   const pupil = local.y + distance * local.dy;
+  const x = local.x + distance * local.dx;
   ray.z += distance * ray.dz;
   ray.y += distance * ray.dy;
-  const slope = sagSlope(front, pupil);
-  const normalZ = cos + slope * sin;
-  const normalY = sin - slope * cos;
-  const factor = 2 * (ray.dz * normalZ + ray.dy * normalY) / (1 + slope * slope);
+  ray.x = x;
+  const radial = Math.hypot(pupil, x);
+  const slope = sagSlope(front, radial);
+  const gradient = radial ? slope / radial : 0;
+  const normalZ = cos + gradient * pupil * sin;
+  const normalY = sin - gradient * pupil * cos;
+  const normalX = -gradient * x;
+  const factor = 2 * (ray.dz * normalZ + ray.dy * normalY + ray.dx * normalX) / (1 + slope * slope);
   if (event.kind === 'reflectingMirror' && (factor >= 0 || ray.dz - factor * normalZ <= EPS)) return null;
   ray.dz -= factor * normalZ;
   ray.dy -= factor * normalY;
+  ray.dx -= factor * normalX;
   return pupil;
 }
 
-function traceOne(bench, angle, collectPoints) {
+function traceOne(bench, angle, collectPoints, azimuth = 0) {
   const { source, events } = bench;
-  const ray = { z: bench.z, y: number(source.y, 0), dz: Math.cos(angle), dy: Math.sin(angle) };
+  const sine = Math.sin(angle);
+  const ray = { z: bench.z, y: number(source.y, 0), x: 0, dz: Math.cos(angle), dy: sine * Math.cos(azimuth), dx: sine * Math.sin(azimuth) };
   const launchedBackward = ray.dz < -EPS;
   let n = bench.n;
   let status = "transmitted";
   let reflectionCount = 0;
   let lastOptic = null;
   let pupil = 0;
+  let imageOrigin = { z: ray.z, y: ray.y };
   const points = [];
   const point = () => {
     if (!collectPoints) return;
     const previous = points.at(-1);
-    if (!previous || Math.abs(previous.z - ray.z) > EPS || Math.abs(previous.y - ray.y) > EPS) {
-      points.push({ z: ray.z, y: ray.y });
+    if (!previous || Math.abs(previous.z - ray.z) > EPS || Math.abs(previous.y - ray.y) > EPS || Math.abs(previous.x - ray.x) > EPS) {
+      points.push({ z: ray.z, y: ray.y, x: ray.x });
     }
   };
   function miss() {
@@ -550,44 +581,63 @@ function traceOne(bench, angle, collectPoints) {
         break;
       }
       point();
-      if (event.kind === "gradient") {
+      if (event.kind === 'detector') {
+        status = Math.hypot(ray.y, ray.x) <= event.radius + EPS ? 'detected' : 'missedDetector';
+        break;
+      } else if (event.kind === "gradient") {
         const entranceN = indexInGradient(event, ray.z);
         if (!inside && !refractRay(ray, null, n, entranceN)) {
           status = "tir";
           break;
         }
         n = entranceN;
-        const p = n * ray.dy;
-        const criticalN = Math.abs(p);
+        const py = n * ray.dy;
+        const px = n * ray.dx;
+        const p = Math.hypot(py, px);
+        const unitY = p ? py / p : 0;
+        const unitX = p ? px / p : 0;
         for (const sample of gradientSamples(event, ray.z, collectPoints ? 16 : 1, direction)) {
           const distance = Math.abs(sample.z - ray.z);
-          if (sample.n <= criticalN) {
-            const toTurn = distance * (criticalN - n) / (sample.n - n);
-            ray.y += gradientOffset(toTurn, n, criticalN, p);
+          if (sample.n <= p) {
+            const toTurn = distance * (p - n) / (sample.n - n);
+            const shift = gradientOffset(toTurn, n, p, p);
+            ray.y += shift * unitY;
+            ray.x += shift * unitX;
             ray.z += direction * toTurn;
             point();
             status = "tir";
             break;
           }
-          ray.y += gradientOffset(distance, n, sample.n, p);
+          const shift = gradientOffset(distance, n, sample.n, p);
+          ray.y += shift * unitY;
+          ray.x += shift * unitX;
           ray.z = sample.z;
           n = sample.n;
           point();
         }
         if (status === "tir") break;
-        ray.dy = p / n;
-        ray.dz = direction * Math.sqrt(1 - ray.dy * ray.dy);
+        ray.dy = py / n;
+        ray.dx = px / n;
+        ray.dz = direction * Math.sqrt(1 - (p / n) ** 2);
       } else if (event.kind === "boundary") {
         if (!refractRay(ray, null, n, exteriorN)) {
           status = "tir";
           break;
         }
         n = exteriorN;
-      } else if (Math.abs(ray.y) <= event.radius + EPS) {
+      } else if (event.kind === 'apertureStop') {
+        if (Math.hypot(ray.y, ray.x) > event.radius + EPS) {
+          status = 'blocked';
+          break;
+        }
+        if (!lastOptic) apertureHeight = ray.y;
+      } else if (Math.hypot(ray.y, ray.x) <= event.radius + EPS) {
         const slope = ray.dy / Math.abs(ray.dz) - ray.y / event.focalLength;
-        const norm = Math.hypot(1, slope);
+        const slopeX = ray.dx / Math.abs(ray.dz) - ray.x / event.focalLength;
+        const norm = Math.hypot(1, slope, slopeX);
         ray.dz = direction / norm;
         ray.dy = slope / norm;
+        ray.dx = slopeX / norm;
         apertureHeight = ray.y;
       } else if (miss()) break;
     }
@@ -596,19 +646,23 @@ function traceOne(bench, angle, collectPoints) {
         label: event.label, kind: event.kind };
       pupil = apertureHeight / event.radius;
     }
+    if ((apertureHeight !== null && event.kind !== 'apertureStop') || event.kind === 'boundary' || event.kind === 'gradient') {
+      imageOrigin = { z: ray.z, y: ray.y };
+    }
     index += direction;
   }
   if (budget < 0) status = "invalid";
-  const exit = status === "transmitted" ? { ...ray, n } : null;
-  if (exit && collectPoints) {
+  const exit = status === "transmitted" || status === 'detected' ? { ...ray, n, imageOrigin } : null;
+  if (status === 'transmitted' && collectPoints) {
     // Limit uncollected grazing rays to a finite plot extent.
     const side = Math.max(10, (bench.right - bench.left) * .5);
     const axial = Math.abs(ray.dz) > EPS ? ((ray.dz > 0 ? bench.right : bench.left) - ray.z) / ray.dz : Infinity;
-    const lateral = Math.abs(ray.dy) > EPS ? ((ray.dy > 0 ? side : -side) - ray.y) / ray.dy : Infinity;
+    const [, lateral] = radialInterval(ray, side);
     const distance = Math.max(0, Math.min(axial, lateral));
     if (Number.isFinite(distance)) {
       ray.z += distance * ray.dz;
       ray.y += distance * ray.dy;
+      ray.x += distance * ray.dx;
       point();
     }
   }
@@ -691,9 +745,35 @@ function sourceAperture(bundle, n, direction) {
   return n * Math.sin((Math.max(...angles) - Math.min(...angles)) / 2);
 }
 
+function collectedSolidAngle(rays, collected) {
+  let solidAngle = 0;
+  for (const direction of [1, -1]) {
+    const samples = new Map();
+    for (const ray of rays) {
+      const axial = direction * Math.cos(ray.angle);
+      if (axial < -EPS) continue;
+      const polar = Math.atan2(Math.abs(Math.sin(ray.angle)), Math.max(0, axial));
+      const key = Math.round(polar * 1e9);
+      const previous = samples.get(key);
+      samples.set(key, { polar, accepted: !!previous?.accepted || collected.has(ray) });
+    }
+    let previous = null;
+    for (const sample of [...samples.values()].sort((a, b) => a.polar - b.polar)) {
+      // Rotate each sampled accepted interval about the bench axis. Keep the
+      // two emission hemispheres separate even when their image cones overlap.
+      if (previous?.accepted && sample.accepted) {
+        solidAngle += 2 * Math.PI * (Math.cos(previous.polar) - Math.cos(sample.polar));
+      }
+      previous = sample;
+    }
+  }
+  return solidAngle;
+}
+
 function focus(bundle, total, collectPoints) {
   const output = {
-    focusZ: null, focusY: null, na: null, rms: null, transmitted: bundle.length,
+    focusZ: null, focusY: null, na: null, focusConeNA: null, focusHalfAngleDeg: null,
+    rms: null, transmitted: bundle.length,
     reflected: bundle.filter((ray) => ray.reflectionCount).length, total, n: null, virtual: null,
   };
   if (bundle.length < 2) return { output, fan: [] };
@@ -705,7 +785,8 @@ function focus(bundle, total, collectPoints) {
     const slope = transverse / axial;
     const z = (exit.z - chief.z) * dz + (exit.y - chief.y) * dy;
     const height = (exit.y - chief.y) * dz - (exit.z - chief.z) * dy - z * slope;
-    return { slope, height, z, pupil, aperture: exit.n * Math.abs(transverse) };
+    const origin = (exit.imageOrigin.z - chief.z) * dz + (exit.imageOrigin.y - chief.y) * dy;
+    return { slope, height, origin, pupil, angle: Math.atan2(transverse, axial), aperture: exit.n * Math.abs(transverse) };
   });
   const count = lines.length;
   const mean = (key) => lines.reduce((sum, line) => sum + line[key], 0) / count;
@@ -721,7 +802,13 @@ function focus(bundle, total, collectPoints) {
   output.focusZ = chief.z + distance * dz - centroid * dy;
   output.focusY = chief.y + distance * dy + centroid * dz;
   output.rms = Math.sqrt(lines.reduce((sum, line) => sum + (line.height + line.slope * distance - centroid) ** 2, 0) / count);
-  output.virtual = lines.some((line) => distance < line.z - EPS);
+  output.virtual = lines.some((line) => distance < line.origin - EPS);
+  if (!output.virtual && bundle.every(({ exit }) => Math.abs(exit.n - chief.n) <= EPS * chief.n)) {
+    const angles = lines.map(({ angle }) => angle);
+    const halfAngle = (Math.max(...angles) - Math.min(...angles)) / 2;
+    output.focusHalfAngleDeg = halfAngle * 180 / Math.PI;
+    output.focusConeNA = chief.n * Math.sin(halfAngle);
+  }
   const fan = collectPoints && bundle[0].lastOptic ? lines.map(({ height, slope, pupil }) => ({
     pupil, transverse: height + distance * slope - centroid,
   })) : [];
@@ -734,15 +821,20 @@ function trace(model, collectPoints, axis = "X") {
   const rays = rayAngles(bench, rayCount).map((angle) => traceOne(bench, angle, collectPoints));
   const { bundle, paths, selected } = collectImageRays(rays, bench.source);
   const { output, fan } = focus(bundle, rays.length, collectPoints);
-  if (collectPoints && (bench.source.fullCircle || bundle.some((ray) => ray.launchedBackward && ray.reflectionCount))) {
+  const collected = new Set(bundle);
+  if (collectPoints) {
     output.sourceNAForward = sourceAperture(bundle, bench.n, 1);
     output.sourceNABackward = sourceAperture(bundle, bench.n, -1);
+    output.blockedByStops = rays.filter(({ status }) => status === 'blocked').length;
+    if (!bench.source.elliptical && Math.abs(number(bench.source.y, 0)) <= EPS &&
+      !model.elements?.some(({ type, incidenceDeg }) => type !== 'reflectingMirror' && mirrorModel(type) && Math.abs(incidenceDeg ?? 0) > EPS)) {
+      output.collectedSolidAngle = collectedSolidAngle(rays, collected);
+    }
   }
   if (rays.some((ray) => ray.status === "clipped")) bench.warnings.add("Some rays miss a clear aperture.");
   if (rays.some((ray) => ray.status === "tir")) bench.warnings.add("Some rays reach total internal reflection and leave the sequential trace.");
   if (rays.some((ray) => ray.status === "invalid")) bench.warnings.add("Some rays leave the sequential bench or exceed the reflection limit.");
   if (output.transmitted >= 2 && output.focusZ == null) bench.warnings.add("The collected fan has no finite focus.");
-  const collected = new Set(bundle);
   return {
     output, warnings: [...bench.warnings],
     ...(collectPoints && {
@@ -769,6 +861,175 @@ export function traceRays(model) {
   return traceAxes(model, true);
 }
 
+export function collectionDetector(model) {
+  return {
+    z: model.source?.detectorZ ?? model.endZ ?? 500,
+    diameter: model.source?.detectorDiameter ?? 10,
+  };
+}
+
+function collectionBench(model) {
+  const bench = buildBench(model, 'X', false, true, true);
+  const detector = collectionDetector(model);
+  const valid = Number.isFinite(detector.z) && detector.z > bench.z + EPS && detector.z <= bench.right + EPS &&
+    Number.isFinite(detector.diameter) && detector.diameter > 0;
+  if (!valid) bench.warnings.add('Place the detector after the source and within the plot. Its diameter must be positive.');
+  else if (bench.events.some(({ start, end }) => start < detector.z - EPS && end > detector.z + EPS)) {
+    bench.warnings.add('The detector plane intersects an optic or index gradient. Place it in a gap.');
+  } else {
+    const event = { kind: 'detector', start: detector.z, end: detector.z, radius: detector.diameter / 2 };
+    const index = bench.events.findIndex(({ start }) => start > detector.z);
+    bench.events.splice(index < 0 ? bench.events.length : index, 0, event);
+    if (bench.index < 0) bench.index = bench.events.indexOf(event);
+    return { ...bench, detector, source: { ...bench.source, fullCircle: true } };
+  }
+  return { ...bench, detector: null };
+}
+
+function collectionAngles(bench, resolution) {
+  const base = rayAngles(bench, resolution).map((angle) => Math.acos(clamp(Math.cos(angle), -1, 1)));
+  for (let i = 0; i <= 36; i++) base.push(Math.acos(1 - 2 * i / 36));
+  const pupils = bench.events.filter(({ kind }) => kind !== 'gradient' && kind !== 'boundary');
+  const entrances = new Set([pupils.find(({ start }) => start > bench.z),
+    pupils.findLast(({ start }) => start < bench.z),
+    pupils.findLast(({ start, mirror }) => mirror === 'reflecting' && start < bench.z),
+    pupils.find(({ kind }) => kind === 'detector')]);
+  return { base, entrances: [...entrances].filter(Boolean) };
+}
+
+function integrateAzimuth(bench, azimuth, base, entrances) {
+  const angles = [...base];
+  const height = number(bench.source.y, 0);
+  for (const { start, radius } of entrances) {
+    const along = height * Math.cos(azimuth);
+    const across = height * Math.sin(azimuth);
+    const chord = radius * radius - across * across;
+    if (chord < 0) continue;
+    const rim = Math.sqrt(chord);
+    const near = Math.max(0, -along - rim);
+    const far = -along + rim;
+    if (far <= 0) continue;
+    for (let i = 0; i <= 8; i++) {
+      const acute = Math.atan2(near + (far - near) * i / 8, Math.abs(start - bench.z));
+      angles.push(start > bench.z ? acute : Math.PI - acute);
+    }
+  }
+  angles.sort((a, b) => a - b);
+  let front = 0;
+  let rear = 0;
+  let previous = 0;
+  const detected = (angle) => traceOne(bench, angle, false, azimuth).status === 'detected';
+  let accepted = detected(previous);
+  const representatives = accepted ? [0] : [];
+  for (const angle of angles) {
+    if (angle - previous < 1e-10) continue;
+    const nextAccepted = detected(angle);
+    let start = previous;
+    let end = angle;
+    if (accepted !== nextAccepted) {
+      let a = previous;
+      let b = angle;
+      for (let i = 0; i < 13; i++) {
+        const mid = (a + b) / 2;
+        if (detected(mid) === accepted) a = mid;
+        else b = mid;
+      }
+      if (accepted) end = a;
+      else start = b;
+    }
+    if (accepted || nextAccepted) {
+      if (start < Math.PI / 2) front += (Math.cos(start) - Math.cos(Math.min(end, Math.PI / 2))) / 2;
+      if (end > Math.PI / 2) rear += (Math.cos(Math.max(start, Math.PI / 2)) - Math.cos(end)) / 2;
+    }
+    if (nextAccepted) representatives.push(angle);
+    previous = angle;
+    accepted = nextAccepted;
+  }
+  return { front, rear, representatives };
+}
+
+function measureCollection(bench, resolution, details) {
+  const { base, entrances } = collectionAngles(bench, resolution);
+  const height = Math.abs(number(bench.source.y, 0));
+  if (height <= EPS) {
+    // At an axial source, rotating a meridional ray gives the exact 3D ray.
+    return { ...integrateAzimuth(bench, 0, base, entrances), symmetric: true, scans: [] };
+  }
+  const count = Math.max(12, Math.min(32, Math.ceil(resolution / 2)));
+  const cuts = Array.from({ length: count + 1 }, (_, i) => i * 2 * Math.PI / count);
+  for (const { radius } of entrances) {
+    if (radius >= height) continue;
+    const half = Math.asin(radius / height);
+    const center = bench.source.y > 0 ? Math.PI : 0;
+    // Sample the projected acceptance sector itself, including narrow sectors
+    // which would otherwise fall inside one azimuth bin.
+    const subdivisions = resolution >= 24 ? 24 : 12;
+    for (let i = 0; i <= subdivisions; i++) {
+      cuts.push((center - half * Math.cos(Math.PI * i / subdivisions) + 2 * Math.PI) % (2 * Math.PI));
+    }
+  }
+  cuts.sort((a, b) => a - b);
+  let front = 0;
+  let rear = 0;
+  const scans = [];
+  for (let i = 1; i < cuts.length; i++) {
+    const width = cuts[i] - cuts[i - 1];
+    if (width <= EPS) continue;
+    const azimuth = (cuts[i] + cuts[i - 1]) / 2;
+    const result = integrateAzimuth(bench, azimuth, base, entrances);
+    front += result.front * width / (2 * Math.PI);
+    rear += result.rear * width / (2 * Math.PI);
+    if (details && result.representatives.length) scans.push({ azimuth, angles: result.representatives });
+  }
+  if (!details) return { front, rear };
+  return { front, rear, scans, representatives: integrateAzimuth(bench, 0, base, entrances).representatives,
+    negative: integrateAzimuth(bench, Math.PI, base, entrances).representatives };
+}
+
+function collectionTrace(model, details = true, resolution = null) {
+  const bench = collectionBench(model);
+  if (!bench.detector) return { output: { collectionEfficiency: null }, warnings: [...bench.warnings], rays: [], rays3D: [] };
+  const count = Math.round(clamp(positive(bench.source.rayCount, 31), 3, 201));
+  const measured = measureCollection(bench, resolution ?? Math.min(41, count), details);
+  const output = { collectionEfficiency: measured.front + measured.rear,
+    frontEfficiency: measured.front, rearEfficiency: measured.rear };
+  if (!details) return { output, warnings: [...bench.warnings] };
+
+  function subset(samples, limit) {
+    const size = Math.min(limit, samples.length);
+    return Array.from({ length: size }, (_, i) => samples[
+      Math.round(i * (samples.length - 1) / Math.max(1, size - 1))]);
+  }
+  const selected = subset(measured.representatives, 13);
+  const negative = measured.symmetric ? selected : subset(measured.negative, 13);
+  const angles = [...rayAngles(bench, Math.min(count, 23)), ...selected, ...negative.map((angle) => -angle)];
+  const rays = [...new Set(angles.map((angle) => Number(angle.toPrecision(10))))].map((angle) => traceOne(bench, angle, true));
+  const displayRay = ({ points, status, reflectionCount, launchedBackward }) => ({
+    points, status, reflected: reflectionCount > 0, launchedBackward, collected: status === 'detected',
+  });
+  const bundle = rays.filter(({ status }) => status === 'detected');
+  const { output: image, fan } = focus(bundle, rays.length, true);
+  const rays3D = [];
+  const overviewAngles = Array.from({ length: 10 }, (_, i) => Math.acos(1 - (2 * i + 1) / 10));
+  if (measured.symmetric) overviewAngles.push(...selected);
+  for (let i = 0; i < 10; i++) {
+    const azimuth = i * 2 * Math.PI / 10;
+    rays3D.push(...overviewAngles.map((angle) => displayRay(traceOne(bench, angle, true, azimuth))));
+  }
+  for (const { azimuth, angles: scan } of subset(measured.scans, 12)) {
+    rays3D.push(...subset(scan, 7).map((angle) => displayRay(traceOne(bench, angle, true, azimuth))));
+  }
+  return {
+    output: { ...image, ...output, blockedByStops: rays.filter(({ status }) => status === 'blocked').length },
+    warnings: [...bench.warnings], rays: rays.map(displayRay), rays3D, fan, detector: bench.detector,
+    left: bench.left, regions: mediaRegions(bench),
+  };
+}
+
+export function traceCollection3D(model) {
+  return collectionTrace(model);
+}
+
 function fitVariables(model, variables) {
   return variables.filter(({ id, field, min, max }) => {
     const owner = id === "source" ? model.source : model.elements?.find((element) => element.id === id);
@@ -784,6 +1045,61 @@ function updateModel(model, variables, normalized) {
     owner[field] = min + normalized[index] * (max - min);
   }
   return { ...model, source, elements };
+}
+
+export function optimizeCollection(model, { variables = [] } = {}) {
+  const adjustable = fitVariables(model, variables).filter(({ id, field }) => id !== 'source' && field === 'z');
+  if (!adjustable.length) throw new Error('Choose at least one movable optic with valid travel bounds.');
+  const baseline = collectionTrace(model, false).output.collectionEfficiency;
+  const coarse = Math.abs(number(model.source?.y, 0)) > EPS ? 17 : null;
+  const seeds = [];
+  let iterations = 0;
+  function evaluate(values) {
+    iterations++;
+    const candidateModel = updateModel(model, adjustable, values);
+    const result = collectionTrace(candidateModel, false, coarse);
+    const efficiency = result.warnings.some((warning) => warning.includes('was skipped'))
+      ? null : result.output.collectionEfficiency;
+    const candidate = { model: candidateModel, values, efficiency: efficiency ?? -Infinity };
+    seeds.push(candidate);
+    return candidate;
+  }
+  const initial = adjustable.map(({ id, min, max }) => clamp(
+    (model.elements.find((element) => element.id === id).z - min) / (max - min), 0, 1));
+  let best = evaluate(initial);
+  let random = 47129;
+  function sample() {
+    random = (Math.imul(random, 1664525) + 1013904223) >>> 0;
+    return random / 2 ** 32;
+  }
+  for (let i = 0; i < Math.min(68, 24 + 6 * adjustable.length); i++) {
+    const next = evaluate(initial.map(sample));
+    if (next.efficiency > best.efficiency) best = next;
+  }
+  let step = .25;
+  while (iterations < 240 && step >= .002) {
+    const previous = best;
+    for (let axis = 0; axis < adjustable.length && iterations < 240; axis++) {
+      for (const sign of [-1, 1]) {
+        const values = [...best.values];
+        values[axis] = clamp(values[axis] + sign * step, 0, 1);
+        if (values[axis] === best.values[axis]) continue;
+        const next = evaluate(values);
+        if (next.efficiency > best.efficiency) best = next;
+      }
+    }
+    if (previous === best) step /= 2;
+  }
+  let result = null;
+  for (const candidate of seeds.sort((a, b) => b.efficiency - a.efficiency).slice(0, 8)) {
+    if (!Number.isFinite(candidate.efficiency)) continue;
+    const { output, warnings } = collectionTrace(candidate.model, false);
+    if (warnings.some((warning) => warning.includes('was skipped'))) continue;
+    if (!result || output.collectionEfficiency > result.output.collectionEfficiency) result = { model: candidate.model, output };
+  }
+  if (!result) return { achieved: false, baseline, iterations };
+  const improved = result.output.collectionEfficiency > (baseline ?? -Infinity) + 1e-8;
+  return { ...result, achieved: true, improved, baseline, iterations };
 }
 
 function waistAreaOverlap(output, targets, radii) {
@@ -886,26 +1202,21 @@ function boundedLeastSquares(start, evaluate, residual, limit) {
 export function fitSystem(model, {
   mode, targets = {}, variables = [], minimumAreaOverlap = DEFAULT_WAIST_AREA_OVERLAP,
 } = {}) {
-  const isRay = mode === "ray";
-  const evaluate = isRay ? traceAxes : gaussian;
-  const fields = isRay
-    ? ["focusZ", "na", "focusZY", "naY"]
-    : ["waistX", "waistY", "positionX", "positionY"];
+  if (mode === 'ray') return optimizeCollection(model, { variables });
+  const fields = ["waistX", "waistY", "positionX", "positionY"];
   const goals = fields.filter((field) => Number.isFinite(targets[field]));
   const radii = goals.filter((field) => field.startsWith("waist"));
   const positions = goals.filter((field) => field.startsWith("position"));
   const adjustable = fitVariables(model, variables);
   const dimensions = adjustable.length;
-  const meetsTargets = ({ score, positionError, areaOverlap }) => goals.length > 0 && Number.isFinite(score) && (isRay || (
-    positionError <= FIT_POSITION_TOLERANCE_MM && (areaOverlap === null || areaOverlap + 1e-12 >= minimumAreaOverlap)
-  ));
+  const meetsTargets = ({ score, positionError, areaOverlap }) => goals.length > 0 && Number.isFinite(score) &&
+    positionError <= FIT_POSITION_TOLERANCE_MM && (areaOverlap === null || areaOverlap + 1e-12 >= minimumAreaOverlap);
   let iterations = 0;
   let best;
 
   function better(next, previous) {
     if (!previous) return true;
     if (!Number.isFinite(next.score)) return false;
-    if (isRay) return next.score < previous.score;
     const positionMet = next.positionError <= FIT_POSITION_TOLERANCE_MM;
     const previousPositionMet = previous.positionError <= FIT_POSITION_TOLERANCE_MM;
     if (positionMet !== previousPositionMet) return positionMet;
@@ -916,17 +1227,13 @@ export function fitSystem(model, {
   function candidate(values) {
     iterations++;
     const fitModel = updateModel(model, adjustable, values);
-    const evaluation = evaluate(fitModel, false);
-    const { warnings } = evaluation;
-    const output = evaluation.outputY ? {
-      ...evaluation.output, focusZY: evaluation.outputY.focusZ, naY: evaluation.outputY.na,
-    } : evaluation.output;
+    const { warnings, output } = gaussian(fitModel, false);
     const unavailable = warnings.some((warning) => warning.includes("was skipped")) ||
       fitModel.elements.some(({ type, z }) => type === 'reflectingMirror' && !isBehindSource(z, number(fitModel.source.z, 0)));
     const residual = goals.map((field) => {
       const value = output[field];
       if (!Number.isFinite(value) || unavailable || (field.startsWith("waist") && !(value > 0 && targets[field] > 0))) return Infinity;
-      const proportion = field.startsWith("waist") || field === "na";
+      const proportion = field.startsWith('waist');
       const scale = Math.max(Math.abs(targets[field]), proportion ? 0.001 : 1);
       return (value - targets[field]) / scale;
     });

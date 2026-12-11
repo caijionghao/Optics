@@ -46,7 +46,12 @@
             <div class="section-title"><span class="section-icon" id="chart-icon"></span><h2 id="chart-title">Beam propagation</h2></div>
             <div class="chart-meta"><div class="legend" id="legend"></div><strong id="vacuum-wavelength"></strong></div>
           </div>
+          <div class="chart-views" id="chart-views" role="group" aria-label="Ray tracing view" hidden>
+            <button type="button" class="button quiet compact" id="view-bench" aria-pressed="true">2D bench</button>
+            <button type="button" class="button quiet compact" id="view-3d" aria-pressed="false">3D view</button>
+          </div>
           <div class="bench-plot" id="bench"></div>
+          <div class="bench-plot" id="collection-3d" hidden></div>
           <div class="chart-toolbar">
             <span class="chart-hint" id="chart-hint"></span>
             <div class="zoom-tools" aria-label="Plot view">
@@ -63,6 +68,11 @@
             <span class="results-context" id="results-context"></span>
           </div>
           <div id="results" class="results"></div>
+          <details class="na-details" id="na-details" hidden>
+            <summary>NA and collection</summary>
+            <div class="results" id="na-results"></div>
+            <p class="help">Focus cone NA and chief-ray NA describe the detector-bound rays in the 2D section. Collection efficiency is computed over the full 3D sphere.</p>
+          </details>
           <ul id="warnings" class="warnings" hidden></ul>
         </section>
 
@@ -91,6 +101,7 @@
             <button id="tab-fit" aria-pressed="false"></button>
             <button id="tab-environment" aria-pressed="false"></button>
             <button id="tab-display" aria-pressed="false"></button>
+            <button id="tab-detector" aria-pressed="false" hidden></button>
           </div>
           <div id="inspector-content" class="inspector-content"></div>
         </section>

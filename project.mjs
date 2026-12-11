@@ -17,6 +17,8 @@ export const sourceDefaults = {
   fullCircle: false,
   rayImagePath: '',
   rayCount: 31,
+  detectorZ: null,
+  detectorDiameter: 10,
 };
 
 export const catalog = {
@@ -55,6 +57,10 @@ export const catalog = {
   reflectingMirror: {
     name: 'Reflecting mirror', description: 'Front-facing collector behind the source', icon: 'mirror', rayOnly: true,
     defaults: { diameter: 25.4, r1: 120 },
+  },
+  apertureStop: {
+    name: 'Aperture stop', description: 'Centered circular opening for ray filtering', icon: 'aperture', rayOnly: true,
+    defaults: { diameter: 10 },
   },
   boundary: {
     name: 'Index boundary', description: 'Planar transition to a new medium', icon: 'boundary',
@@ -99,6 +105,7 @@ const minValue = {
   halfAngleDeg: 0.001,
   rayCount: 3,
   diameter: 0.001,
+  detectorDiameter: 0.001,
   thickness: 0.001,
   gradientLength: 0.001,
 };
@@ -130,11 +137,15 @@ export function readProject(value) {
   const source = {};
   for (const key of supportedSource) {
     if (typeof sourceDefaults[key] === 'boolean') source[key] = raw.source[key] === true;
+    else if (key === 'detectorZ' && raw.source[key] == null) source[key] = null;
     else if (key === 'rayImagePath') source[key] = typeof raw.source[key] === 'string' && /^[a-zA-Z0-9_-]{1,80}:[+-]$/.test(raw.source[key]) ? raw.source[key] : '';
     else source[key] = readValue(raw.source, key, sourceDefaults[key]);
   }
   const endZ = readValue(raw, 'endZ', 390);
   if (endZ <= source.z) throw new Error('The plot end must be beyond the source.');
+  if (source.detectorZ !== null && (source.detectorZ <= source.z || source.detectorZ > endZ)) {
+    throw new Error('The detector must be after the source and within the plot.');
+  }
   const ids = new Set(['source']);
   const elements = raw.elements.map((element) => {
     if (!element || !Object.hasOwn(catalog, element.type) || typeof element.id !== 'string'
@@ -154,7 +165,7 @@ export function readProject(value) {
       }
     }
     for (const key of axisFields) {
-      if (Object.hasOwn(result, key) && element[key + 'Y'] != null) {
+      if (element.type !== 'apertureStop' && Object.hasOwn(result, key) && element[key + 'Y'] != null) {
         result[key + 'Y'] = readValue(element, key + 'Y', result[key]);
       }
     }

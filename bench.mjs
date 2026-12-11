@@ -1,4 +1,4 @@
-import { surfaceSag } from './physics.mjs';
+import { collectionDetector, surfaceSag } from './physics.mjs';
 import { axisPrescription, focalLength, hasFocalLength, mirrorModel, mirrorProjection } from './prescription.mjs';
 import { DEFAULT_REGION_OPACITY, isMediumChange, regionColor } from './medium.mjs';
 
@@ -24,6 +24,7 @@ const opticNames = {
   mirror: 'Curved mirror',
   steeringMirror: 'Steering mirror',
   reflectingMirror: 'Reflecting mirror',
+  apertureStop: 'Aperture stop',
   boundary: 'Boundary',
   gradient: 'Gradient',
 };
@@ -73,7 +74,7 @@ function defaultView({ system, mode, result }) {
   let maxY = .1;
 
   for (const element of system?.elements ?? []) {
-    if (!finite(element.z) || (mode !== 'ray' && element.type === 'reflectingMirror')) continue;
+    if (!finite(element.z) || (mode !== 'ray' && ['reflectingMirror', 'apertureStop'].includes(element.type))) continue;
     minZ = Math.min(minZ, element.z);
     const length = element.type === 'gradient' ? element.gradientLength : element.thickness;
     maxZ = Math.max(maxZ, element.z + (finite(length) ? Math.max(0, length) : 0));
@@ -176,12 +177,13 @@ function gaussianMarkup(system, samples, scales) {
 
 function rayMarkup(rays, scales, axisY = false) {
   return [...rays].sort((a, b) => Number(a.collected) - Number(b.collected)).map(ray => {
-    const color = ray.collected ? (axisY ? colors.mint : colors.cyan) : colors.muted;
+    const blocked = ray.status === 'blocked';
+    const color = ray.collected ? (axisY ? colors.mint : colors.cyan) : blocked ? colors.amber : colors.muted;
     const points = ray.points.filter(point => finite(point.z) && finite(point.y))
       .map(point => [scales.x(point.z), scales.y(point.y)]);
     const pattern = ray.collected ? '' : ' stroke-dasharray="3 5"';
-    return `<path class="${ray.collected ? 'bench-ray-collected' : 'bench-ray-uncollected'}${ray.reflected ? ' bench-ray-reflected' : ''}${ray.launchedBackward ? ' bench-ray-backward' : ''}" d="${pathThrough(points)}"
-      fill="none" stroke="${color}" stroke-width="${ray.collected ? '1.25' : '1'}" opacity="${ray.collected ? '.84' : '.33'}"${pattern}/>`;
+    return `<path class="${ray.collected ? 'bench-ray-collected' : 'bench-ray-uncollected'}${ray.reflected ? ' bench-ray-reflected' : ''}${ray.launchedBackward ? ' bench-ray-backward' : ''}${blocked ? ' bench-ray-blocked' : ''}" d="${pathThrough(points)}"
+      fill="none" stroke="${color}" stroke-width="${ray.collected ? '1.25' : '1'}" opacity="${ray.collected ? '.84' : blocked ? '.65' : '.33'}"${pattern}/>`;
   }).join('');
 }
 
@@ -194,16 +196,32 @@ function sourceMarkup(system, mode, scales) {
     <circle cx="${x}" cy="${y}" r="3.3" fill="${colors.cyan}"/><title>Source</title></g>`;
 }
 
+function detectorMarkup(detector, scales) {
+  if (!detector) return '';
+  const { left, right, top, bottom, x, y } = scales;
+  const position = x(detector.z);
+  if (position < left || position > right) return '';
+  const high = clamp(y(detector.diameter / 2), top, bottom);
+  const low = clamp(y(-detector.diameter / 2), top, bottom);
+  return `<g class="bench-detector" role="button" tabindex="0" aria-label="Edit detector">
+    <rect class="bench-detector-hit" x="${position - 8}" y="${top}" width="16" height="${bottom - top}" fill="transparent"/>
+    ${line(position, top, position, bottom, 'stroke="var(--bench-cyan)" opacity=".55" stroke-dasharray="3 4"')}
+    ${line(position, high, position, low, 'stroke="var(--bench-cyan)" stroke-width="4" stroke-linecap="round"')}
+    <text class="bench-annotation" x="${clamp(position - 8, left + 10, right - 43)}" y="${top + 17}" fill="var(--bench-cyan)" text-anchor="end">Detector</text>
+    <title>Detector Ø ${formatTick(detector.diameter, .01)} mm at z = ${formatTick(detector.z, .01)} mm</title></g>`;
+}
+
 function focusMarkup(system, mode, output, scales, outputY) {
   const { x, y, left, right, top, bottom } = scales;
   const { waist = true, rayleigh = true } = system.display ?? {};
   if (!output || (!waist && (mode === 'ray' || !rayleigh))) return '';
+  const rayMarker = (out, prefix = '') => ({ z: out.focusZ, h: out.focusY,
+    text: `${prefix}${out.virtual ? 'Virtual focus' : 'Best focus'}`, coneNA: out.focusConeNA });
   const markers = mode === 'ray'
-    ? [{ z: output.focusZ, h: output.focusY, text: output.virtual ? 'Virtual focus' : 'Best focus' }]
+    ? [rayMarker(output, outputY ? 'X ' : '')]
     : [{ z: output.positionX, h: 0, text: system.source?.elliptical ? 'X waist' : 'Beam waist', virtual: output.virtualX, rayleigh: output.rayleighX }];
   if (mode === 'ray' && outputY) {
-    markers[0].text = output.virtual ? 'X virtual focus' : 'X best focus';
-    markers.push({ z: outputY.focusZ, h: outputY.focusY, text: outputY.virtual ? 'Y virtual focus' : 'Y best focus' });
+    markers.push(rayMarker(outputY, 'Y '));
   }
   if (mode === 'gaussian' && system.source?.elliptical) {
     markers.push({ z: output.positionY, h: 0, text: 'Y waist', virtual: output.virtualY, rayleigh: output.rayleighY });
@@ -225,8 +243,17 @@ function focusMarkup(system, mode, output, scales, outputY) {
       <circle cx="${cx}" cy="${cy}" r="4.3" fill="var(--bench-focus-bg)" stroke="${color}" stroke-width="1.5"/>` : '';
     return `<g class="bench-focus-marker">${glyph}
       <text class="bench-annotation" x="${clamp(cx, left + halfWidth, right - halfWidth)}" y="${labelY}" fill="${color}" text-anchor="middle">${text}</text>
-      <title>${markerText} at ${formatTick(marker.z, .01)} mm${rayleighText ? ` · ${rayleighText}` : ''}</title></g>`;
+      <title>${markerText} at ${formatTick(marker.z, .01)} mm${rayleighText ? ` · ${rayleighText}` : ''}${finite(marker.coneNA) ? ` · Focus cone NA ${formatTick(marker.coneNA, .00001)}` : ''}</title></g>`;
   }).join('');
+}
+
+function apertureStopMarkup(cx, cy, gap, top, bottom, selected) {
+  const color = selected ? colors.amber : colors.muted;
+  const blades = [[top, Math.min(bottom, cy - gap)], [Math.max(top, cy + gap), bottom]];
+  return `<g class="bench-aperture-stop">${blades.map(([start, end]) => end > start
+    ? line(cx, start, cx, end, `stroke="${color}" stroke-width="5" opacity=".8"`) : '').join('')}
+    ${[cy - gap, cy + gap].filter((rim) => rim >= top && rim <= bottom)
+      .map((rim) => line(cx - 5, rim, cx + 5, rim, `stroke="${color}" stroke-width="2"`)).join('')}</g>`;
 }
 
 function opticShape(element, cx, cy, halfHeight, selected, pxPerMm, physicalScale, mediumColor) {
@@ -330,7 +357,7 @@ function regionMarkup(system, regions, scales, clipId) {
 }
 
 function opticsMarkup(system, selectedId, view, scales, mode, movableIds) {
-  const elements = (system.elements ?? []).filter(({ type }) => mode === 'ray' || type !== 'reflectingMirror');
+  const elements = (system.elements ?? []).filter(({ type }) => mode === 'ray' || !['reflectingMirror', 'apertureStop'].includes(type));
   const { names = true, focalLengths = true } = system.display ?? {};
   const { x, y, left, right, top, bottom } = scales;
   const cy = y(0);
@@ -368,10 +395,11 @@ function opticsMarkup(system, selectedId, view, scales, mode, movableIds) {
     const aperture = finite(element.diameter) && element.diameter > 0 ? element.diameter : 25;
     const diameter = mirror === 'steering' ? aperture * mirrorProjection(element) : aperture;
     const mediumColor = mediumColors.get(element.id);
+    const stop = element.type === 'apertureStop';
     const extent = mediumColor ? Math.max(Math.abs(top - cy), Math.abs(bottom - cy))
       : physicalScale ? cy - y(diameter / 2)
       : clamp(Math.sqrt(diameter) * 9.5, 24, height * .32);
-    const yOptic = system.source?.elliptical && !mediumColor ? axisPrescription(element, 'Y') : null;
+    const yOptic = system.source?.elliptical && !mediumColor && !stop ? axisPrescription(element, 'Y') : null;
     const yDiameter = yOptic?.diameter ?? diameter;
     const yExtent = physicalScale ? cy - y(yDiameter / 2) : clamp(Math.sqrt(yDiameter) * 9.5, 24, height * .32);
     const yShape = yOptic ? `<g class="bench-y-optic">${opticShape(yOptic, cx, cy, yExtent, false, pxPerMm, physicalScale)}</g>` : '';
@@ -379,7 +407,8 @@ function opticsMarkup(system, selectedId, view, scales, mode, movableIds) {
       ? diameter * pxPerMm * Math.abs(Math.sin((element.incidenceDeg ?? 0) * Math.PI / 180)) : 0;
     const hitWidth = physicalScale ? 30 + mirrorWidth + (element.thickness ?? 0) * pxPerMm : 30;
     const hitLeft = cx - (30 + mirrorWidth) / 2;
-    const hitHalfHeight = clamp(Math.max(extent, yOptic ? yExtent : 0) + 4, 12, Math.max(Math.abs(top - cy), Math.abs(bottom - cy)));
+    const hitLimit = Math.max(Math.abs(top - cy), Math.abs(bottom - cy));
+    const hitHalfHeight = stop ? hitLimit : clamp(Math.max(extent, yOptic ? yExtent : 0) + 4, 12, hitLimit);
     const mirrorLabel = mirror ? (mirror === 'reflecting' ? ' · Reflecting surface' : ' · Forward lens equivalent') : '';
     const title = `${name} at ${formatTick(element.z, .01)} mm${focus ? `, ${focus}` : ''}${movable ? ' · Movable in fit' : ''}${mirrorLabel}`;
     const focalLines = focalLengths && focus ? focus.split(' · ') : [];
@@ -393,9 +422,11 @@ function opticsMarkup(system, selectedId, view, scales, mode, movableIds) {
     const highlight = movable && highlightBottom > highlightTop ? `<rect class="bench-fit-highlight"
       x="${hitLeft}" y="${highlightTop}" width="${hitWidth}" height="${highlightBottom - highlightTop}"
       rx="5" fill="${colors.amber}" fill-opacity=".12" stroke="${colors.amber}" stroke-width="1.5" stroke-dasharray="4 3"/>` : '';
+    const shape = stop ? apertureStopMarkup(cx, cy, extent, top, bottom, selected)
+      : opticShape(element, cx, cy, extent, selected, pxPerMm, physicalScale, mediumColor);
     return `<g class="bench-optic" tabindex="0" role="button" aria-label="${escapeText(title)}" aria-pressed="${selected}" data-optic-id="${escapeText(element.id)}">
       <title>${escapeText(title)}</title>
-      ${guide}${highlight}${opticShape(element, cx, cy, extent, selected, pxPerMm, physicalScale, mediumColor)}${yShape}
+      ${guide}${highlight}${shape}${yShape}
       <rect class="bench-hit" x="${hitLeft}" y="${cy - hitHalfHeight}" width="${hitWidth}" height="${2 * hitHalfHeight}" rx="4" fill="transparent"/>
       ${annotation}</g>`;
   }).join('');
@@ -406,7 +437,7 @@ function opticsMarkup(system, selectedId, view, scales, mode, movableIds) {
  * Draws the meridional plot. The host owns the model and simulation results.
  * Pointer callbacks report axial positions in mm.
  */
-export function createBench(container, { onSelect, onMove, onMoveEnd } = {}) {
+export function createBench(container, { onSelect, onSelectDetector, onMove, onMoveEnd } = {}) {
   const svg = document.createElementNS(svgNS, 'svg');
   const clipId = `optics-plot-${++nextBenchId}`;
   svg.setAttribute('class', 'optics-plot-svg');
@@ -450,11 +481,13 @@ export function createBench(container, { onSelect, onMove, onMoveEnd } = {}) {
         .bench-y-optic [fill]:not([fill="none"]) { fill-opacity: .18; }
         .bench-optic { cursor: ew-resize; outline: none; }
         .bench-optic:hover .bench-hit, .bench-optic:focus-visible .bench-hit { fill: var(--bench-hit); stroke: var(--bench-hit-edge); }
+        .bench-detector { cursor: pointer; }
+        .bench-detector:hover .bench-detector-hit, .bench-detector:focus-visible .bench-detector-hit { fill: var(--bench-hit); stroke: var(--bench-hit-edge); }
       </style>
       <rect x="${left}" y="${top}" width="${right - left}" height="${bottom - top}" fill="none" stroke="${colors.grid}"/>
       <g clip-path="url(#${clipId})">
         ${regionMarkup(system, result?.regions, scales, clipId)}${grid}${data}${focusMarkup(system, mode, result?.output, scales, result?.outputY)}
-        ${sourceMarkup(system, mode, scales)}${optics}
+        ${detectorMarkup(mode === 'ray' && collectionDetector(system), scales)}${sourceMarkup(system, mode, scales)}${optics}
       </g>${labels}`;
     if (focusedOptic !== null && focusedOptic !== undefined) {
       Array.from(svg.querySelectorAll('[data-optic-id]'))
@@ -513,7 +546,7 @@ export function createBench(container, { onSelect, onMove, onMoveEnd } = {}) {
   }, { passive: false });
 
   svg.addEventListener('pointerdown', event => {
-    if (event.button !== 0 || drag) return;
+    if (event.button !== 0 || drag || event.target.closest('.bench-detector')) return;
     const element = opticFromTarget(event.target);
     const view = viewOverride ?? defaultView(state);
     const point = eventPoint(event);
@@ -571,9 +604,15 @@ export function createBench(container, { onSelect, onMove, onMoveEnd } = {}) {
   svg.addEventListener('pointerup', endDrag);
   svg.addEventListener('pointercancel', endDrag);
   svg.addEventListener('lostpointercapture', endDrag);
+  svg.addEventListener('click', event => {
+    if (event.target.closest('.bench-detector')) onSelectDetector?.();
+  });
   svg.addEventListener('keydown', event => {
     const element = opticFromTarget(event.target);
-    if (element && (event.key === 'Enter' || event.key === ' ')) {
+    if (event.target.closest('.bench-detector') && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault();
+      onSelectDetector?.();
+    } else if (element && (event.key === 'Enter' || event.key === ' ')) {
       event.preventDefault();
       onSelect?.(element.id);
     } else if (element && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {

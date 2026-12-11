@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-//go:embed index.html style.css mark.svg app.mjs bench.mjs fit-worker.mjs icons.mjs medium.mjs physics.mjs project.mjs prescription.mjs theme.mjs
+//go:embed index.html style.css mark.svg app.mjs bench.mjs collection-view.mjs fit-worker.mjs icons.mjs medium.mjs physics.mjs project.mjs prescription.mjs theme.mjs
 var assets embed.FS
 
 func desktopHandler(host, preferencePath string) http.Handler {

@@ -20,6 +20,7 @@ const paths = {
   window: '<rect x="9" y="3" width="6" height="18" rx="1"/><path d="m9 10 5-5m-5 14 6-6"/>',
   mirror: '<path d="M12 3c-5 4-5 14 0 18m2-16 3 2m-5 3 5 2m-5 3 5 2m-3 2 3 2"/>',
   thin: '<path d="M12 3v18m-3-15 3-3 3 3m-6 12 3 3 3-3"/>',
+  aperture: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v5m0 8v5"/>',
   boundary: '<path d="M12 3v18M5 6h2m-2 6h2m-2 6h2m10-9h2m-2 6h2"/>',
   gradient: '<path d="M4 19h16M6 16v-2m4 2v-5m4 5V8m4 8V5"/>',
   source: '<circle cx="12" cy="12" r="3"/><path d="M12 3v3m0 12v3M3 12h3m12 0h3M6 6l2 2m8 8 2 2m0-12-2 2m-8 8-2 2"/>',
