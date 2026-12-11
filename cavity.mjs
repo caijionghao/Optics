@@ -149,8 +149,8 @@ function path(model) {
   const steps = [];
   let error = '',
     z = 0;
-  const drift = (length, n = 1) => {
-    if (length > 0) steps.push({ length, n, T: [1, length / n, 0, 1], S: [1, length / n, 0, 1] });
+  const drift = (length, n = 1, medium) => {
+    if (length > 0) steps.push({ length, n, medium, T: [1, length / n, 0, 1], S: [1, length / n, 0, 1] });
   };
   for (const e of elements) {
     const plate = isCavityPlate(e) ? cavityPlate(e, model.wavelength) : null;
@@ -174,7 +174,7 @@ function path(model) {
         optic: e.type,
         interface: plate.plane,
       });
-      drift(plate.length, plate.n);
+      drift(plate.length, plate.n, e.type);
       steps.push({
         T: identity,
         S: identity,
@@ -192,6 +192,7 @@ function path(model) {
     }
   }
   drift(model.length - z);
+  const forwardCount = steps.length;
   if (!error && model.trip === 'standing') {
     if (
       !isCavityMirror(elements[0]) ||
@@ -220,21 +221,28 @@ function path(model) {
       error =
         'Separate the ring mirrors and shorten the longest leg to less than half the perimeter to allow a closed fold.';
   }
-  return { steps, error };
+  return { steps, error, forwardCount };
 }
 function beam(x, y, n, lambda) {
   return { w: 1000 * Math.sqrt((lambda * (x * x + y * y)) / (Math.PI * y)), curvature: x / (n * (x * x + y * y)) };
 }
-export function solveCavity(model, sample = true, probeZ = NaN) {
-  const { steps, error } = path(model);
+export function solveCavity(model, sample = true, probeZ = NaN, { benchOnly = false } = {}) {
+  const { steps, error, forwardCount } = path(model);
+  const displayCount = benchOnly ? forwardCount : steps.length;
   const result = { error, axes: {}, length: steps.reduce((s, p) => s + (p.length || 0), 0) };
+  const mediaByStep = new Map();
   if (sample) {
     result.regions = [];
     result.stations = [];
     let z = 0;
-    for (const step of steps) {
+    for (let i = 0; i < displayCount; i++) {
+      const step = steps[i];
       if (step.optic) result.stations.push({ z, type: step.optic });
-      if (step.n > 1) result.regions.push([z, z + step.length, step.n]);
+      if (step.medium) {
+        const region = { start: z, end: z + step.length, n: step.n, type: step.medium, midpointRadii: {} };
+        result.regions.push(region);
+        mediaByStep.set(i, region);
+      }
       z += step.length || 0;
     }
   }
@@ -251,10 +259,13 @@ export function solveCavity(model, sample = true, probeZ = NaN) {
       waists = [];
     let z = 0;
     let probe = null;
-    for (const step of steps) {
-      if (step.length) {
-        const { length, n } = step;
-        if (probeZ >= z && probeZ <= z + length) probe = { n, ...beam(x + (probeZ - z) / n, y, n, lambda) };
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      if (step.length && i < displayCount) {
+        const { length, n, medium } = step;
+        if (probeZ >= z && probeZ <= z + length) {
+          probe = { n, medium, ...beam(x + (probeZ - z) / n, y, n, lambda) };
+        }
         const focus = -x * n;
         if (focus >= -1e-9 && focus <= length + 1e-9) {
           const pos = z + Math.max(0, Math.min(length, focus));
@@ -264,14 +275,16 @@ export function solveCavity(model, sample = true, probeZ = NaN) {
             waists.push({ z: pos, w, n });
         }
         if (sample) {
+          const region = mediaByStep.get(i);
+          if (region) region.midpointRadii[axis] = beam(x + length / (2 * n), y, n, lambda).w;
           const points = Array.from({ length: 33 }, (_, i) => (length * i) / 32);
           for (const offset of [focus, focus - y * n, focus + y * n])
             if (offset > 0 && offset < length) points.push(offset);
           for (const l of points.sort((a, b) => a - b))
             samples.push({ z: z + l, n, ...beam(x + l / n, y, n, lambda) });
         }
-        z += length;
       }
+      z += step.length || 0;
       [x, y] = transform([x, y], step[axis]);
     }
     if (
@@ -315,7 +328,7 @@ export function fitCavity(model, variables, target) {
     target.dz <= 0 ||
     target.dw <= 0
   )
-    throw Error('Enter a round-trip position, at least one positive waist radius, and positive tolerances.');
+    throw Error('Enter a bench position, at least one positive waist radius, and positive tolerances.');
   let best = null,
     score = Infinity;
   function evaluate(values) {
@@ -324,7 +337,7 @@ export function fitCavity(model, variables, target) {
       new Map(variables.map(({ index, min, max }, i) => [index, min + values[i] * (max - min)])),
     );
     if (trial.length <= 0) return Infinity;
-    const solution = solveCavity(trial, false);
+    const solution = solveCavity(trial, false, NaN, { benchOnly: true });
     if (!solution.axes.T.stable || !solution.axes.S.stable) return Infinity;
     const loss = Math.max(
       ...axes.map((axis) =>

@@ -36,7 +36,7 @@ function plot(
   const ticks = Array.from({ length: 5 }, (_, i) => i / 4);
   return `<svg class="cavity-plot" viewBox="0 0 655 240" role="img" aria-label="${ylabel} against ${xlabel}">
     <text x="12" y="16">${ylabel}</text>
-    ${regions.map(([start, end, n]) => `<rect x="${x(start)}" y="31" width="${x(end) - x(start)}" height="164" fill="var(--bench-glass)" opacity=".12"><title>Dielectric · n = ${fmt(n)}</title></rect>`).join('')}
+    ${regions.map(({ start, end, n, type }) => `<rect x="${x(start)}" y="31" width="${x(end) - x(start)}" height="164" fill="var(--bench-glass)" opacity=".18"><title>${cavityTypes[type]} · ${fmt(start)}–${fmt(end)} mm · n = ${fmt(n)}</title></rect>`).join('')}
     ${stableBand ? `<rect x="72" y="${y(1)}" width="560" height="${y(-1) - y(1)}" fill="var(--accent)" opacity=".12"/>` : ''}
     ${ticks.map((t) => `<line x1="72" x2="632" y1="${y(ymin + t * (ymax - ymin))}" y2="${y(ymin + t * (ymax - ymin))}" stroke="var(--line)"/><text x="66" y="${y(ymin + t * (ymax - ymin)) + 4}" text-anchor="end">${fmt(ymin + t * (ymax - ymin))}</text><text x="${72 + t * 560}" y="214" text-anchor="middle">${fmt(xmin + t * (xmax - xmin))}</text>`).join('')}
     ${series
@@ -57,6 +57,23 @@ function plot(
     ${stations.map((s) => `<line x1="${x(s.z)}" x2="${x(s.z)}" y1="31" y2="195" stroke="var(--bench-axis)" stroke-dasharray="2 5" opacity=".6"><title>${cavityTypes[s.type]} · ${fmt(s.z)} mm</title></line>`).join('')}
     ${waists.flatMap((list, i) => list.map((w) => `<circle cx="${x(w.z)}" cy="${y(w.w)}" r="3.5" fill="var(--panel)" stroke="var(--${i ? 'violet' : 'accent'})" stroke-width="2"><title>${axes[i]} waist · ${fmt(w.w)} µm at ${fmt(w.z)} mm</title></circle>`)).join('')}
     <text x="352" y="235" text-anchor="middle">${xlabel}</text></svg>`;
+}
+
+function mediumReadings(regions) {
+  if (!regions.length) return '';
+  return `<table class="aberration-table cavity-media">
+    <caption>Beam radii at each material midpoint</caption>
+    <thead><tr><th scope="col">Optic · span (mm)</th><th scope="col">Index n</th>
+      <th scope="col">T (µm)</th><th scope="col">S (µm)</th></tr></thead>
+    <tbody>${regions
+      .map(
+        ({ start, end, n, type, midpointRadii }) => `<tr>
+      <th scope="row">${cavityTypes[type]} · ${fmt(start)}–${fmt(end)}</th>
+      <td>${fmt(n)}</td><td>${fmt(midpointRadii.T)}</td><td>${fmt(midpointRadii.S)}</td></tr>`,
+      )
+      .join('')}
+    </tbody>
+  </table>`;
 }
 
 export function createCavityView(root) {
@@ -190,7 +207,7 @@ export function createCavityView(root) {
       ${e ? '<div><button class="button quiet" data-caction="remove">Remove optic</button></div>' : ''}`;
   }
   function fitFields() {
-    return `<div class="field-grid">${field('Round-trip position', 'target-z', target.z, 'mm')}${field('Position tolerance', 'target-dz', target.dz, 'mm')}
+    return `<div class="field-grid">${field('Target bench position', 'target-z', target.z, 'mm')}${field('Position tolerance', 'target-dz', target.dz, 'mm')}
       ${field('T waist radius', 'target-T', target.T, 'µm')}${field('S waist radius', 'target-S', target.S, 'µm')}${field('Radius tolerance', 'target-dw', target.dw, 'µm')}</div>
       <p class="help">Leave an axis blank to fit only the other. Select optics and set their position bounds in mm.</p>
       ${model.elements
@@ -230,7 +247,7 @@ export function createCavityView(root) {
   }
 
   function output(updateMap = true) {
-    const result = solveCavity(model, true, probeZ);
+    const result = solveCavity(model, true, probeZ, { benchOnly: true });
     solution = result;
     bench.draw(model, result, selected, travel);
     get('c-optics-list').innerHTML = opticsList();
@@ -244,7 +261,8 @@ export function createCavityView(root) {
     const regions = result.regions;
     const probe = result.axes.T.probe;
     get('c-probe-result').textContent = probe
-      ? 'n = ' +
+      ? (probe.medium ? cavityTypes[probe.medium] + ' · ' : '') +
+        'n = ' +
         fmt(probe.n) +
         ' · ' +
         axes
@@ -268,16 +286,15 @@ export function createCavityView(root) {
     }
     get('c-propagation').innerHTML =
       `${error ? `<p class="fit-status fit-error" role="alert">${error} Showing propagation from the ${model.seed} µm launch waist on ${unstable.join(' and ')}.${result.error ? ' The preview follows the valid forward path in air after the last usable optic.' : ''}</p>` : '<p class="fit-status">Stable resonator on both axes</p>'}
-      ${legend}${plot(series, { xmin: 0, xmax: result.length, ymin: ymin * 1.05, ymax: ymax * 1.05 || (ymin ? 0 : 1), xlabel: 'Round-trip path (mm)', ylabel: view === 'w' ? 'Beam radius w (µm)' : 'Wavefront curvature 1/R (mm⁻¹)', regions, stations: result.stations, waists: view === 'w' ? axes.map((a) => result.axes[a].waists) : [] })}
-      <p class="help">Shaded intervals mark crystals and windows. ${view === 'w' ? 'Radius is measured at 1/e² intensity.' : 'Zero curvature is a plane wavefront. Positive curvature indicates divergence.'}</p>`;
-    get('c-waists').innerHTML =
-      axes
-        .map((a) => {
-          const r = result.axes[a];
-          return `<div><strong>${a} · ${r.stable ? 'Cavity' : 'Preview'} waists (${r.waists.length})</strong><p class="help">${r.waists.length ? r.waists.map((w) => `${fmt(w.w)} µm at ${fmt(w.z)} mm · n = ${fmt(w.n)}`).join('<br>') : 'No waist along this path.'}</p></div>`;
-        })
-        .join('') +
-      '<p class="help">Positions count distance traveled. A standing wave can visit the same physical waist on both passes.</p>';
+      ${legend}${plot(series, { xmin: 0, xmax: model.length, ymin: ymin * 1.05, ymax: ymax * 1.05 || (ymin ? 0 : 1), xlabel: 'Bench position (mm)', ylabel: view === 'w' ? 'Beam radius w (µm)' : 'Wavefront curvature 1/R (mm⁻¹)', regions, stations: result.stations, waists: view === 'w' ? axes.map((a) => result.axes[a].waists) : [] })}
+      <p class="help">${view === 'w' ? 'Radius is measured at 1/e² intensity.' : 'Zero curvature is a plane wavefront. Positive curvature indicates divergence.'}</p>`;
+    get('c-materials').innerHTML = mediumReadings(regions);
+    get('c-waists').innerHTML = axes
+      .map((a) => {
+        const r = result.axes[a];
+        return `<div><strong>${a} · ${r.stable ? 'Cavity' : 'Preview'} waists (${r.waists.length})</strong><p class="help">${r.waists.length ? r.waists.map((w) => `${fmt(w.w)} µm at ${fmt(w.z)} mm · n = ${fmt(w.n)}`).join('<br>') : 'No waist along this path.'}</p></div>`;
+      })
+      .join('');
     if (!updateMap) return;
     const sweep = [[], []];
     if (mapMax > mapMin && model.elements[mapIndex])
@@ -315,7 +332,7 @@ export function createCavityView(root) {
       <section class="panel cavity-bench-panel"><div class="panel-header"><h2>Optical bench</h2><strong id="c-wavelength"></strong></div>
         <div id="c-bench"></div><div class="cavity-bench-caption"><span>Unfolded path (mm)</span><span>Drag an optic to move it</span></div></section>
       <section class="panel cavity-list-panel"><div class="panel-header"><h2>Optical elements</h2><button class="button primary compact" type="button" data-caction="add">${icon('plus', 14)} Add optic</button></div><div class="optic-list" id="c-optics-list"></div></section>
-      ${panel('Round-trip propagation', select('Plot', 'view', option('w', 'Beam radius', view) + option('curvature', 'Wavefront curvature', view)) + '<div id="c-propagation"></div>' + field('Inspect path position', 'probeZ', probeZ, 'mm') + '<p class="help" id="c-probe-result"></p>')}
+      ${panel('Beam propagation', `<p class="help">${model.trip === 'standing' ? 'Outward pass along the bench. Stability uses the full round trip.' : 'One circuit along the unfolded ring.'}</p>` + select('Plot', 'view', option('w', 'Beam radius', view) + option('curvature', 'Wavefront curvature', view)) + '<div id="c-propagation"></div><div id="c-materials"></div>' + field('Inspect bench position', 'probeZ', probeZ, 'mm') + '<p class="help" id="c-probe-result"></p>')}
       ${panel('Waists along the path', '<div id="c-waists" class="fields"></div>')}
       ${panel(
         'Stability map',

@@ -182,3 +182,55 @@ test('older cavity prescriptions retain the constant index and automatic Brewste
   air.wavelength /= 2;
   close(solveCavity(air).axes.T.waists[0].w, waist / Math.sqrt(2));
 });
+
+test('bench view shows one standing-wave pass but uses the same round-trip mode', () => {
+  const model = defaultCavity();
+  const full = solveCavity(model);
+  const bench = solveCavity(model, true, model.length, { benchOnly: true });
+  assert.equal(bench.length, full.length);
+  assert.equal(bench.regions.length, 1);
+  assert.equal(full.regions.length, 2);
+  assert.equal(bench.regions[0].type, 'brewster');
+  for (const axis of ['T', 'S']) {
+    assert.equal(bench.axes[axis].trace, full.axes[axis].trace);
+    assert.deepEqual(bench.axes[axis].end, full.axes[axis].end);
+    assert.equal(bench.axes[axis].waists.length, 1);
+    const atMirror = bench.axes[axis].samples.filter((p) => p.z === model.length);
+    assert.equal(atMirror.length, 1);
+    close(bench.axes[axis].probe.curvature, atMirror[0].curvature);
+    close(bench.regions[0].midpointRadii[axis], bench.axes[axis].waists[0].w);
+  }
+  assert.equal(solveCavity(model, true, 300, { benchOnly: true }).axes.T.probe, null);
+
+  const ring = {
+    ...model,
+    trip: 'ring',
+    length: 300,
+    elements: [0, 100, 200].map((z) => cavityOptic('mirror', z)),
+  };
+  assert.deepEqual(solveCavity(ring, true, 275, { benchOnly: true }), solveCavity(ring, true, 275));
+});
+
+test('each transmitting optic reports index and beam radii at its midpoint', () => {
+  const model = defaultCavity();
+  model.elements.push(cavityOptic('window', 50));
+  const results = [532, 1064].map((wavelength) => {
+    const design = { ...model, wavelength };
+    const plotted = solveCavity(design, true, NaN, { benchOnly: true });
+    assert.deepEqual(
+      plotted.regions.map((r) => r.type),
+      ['window', 'brewster'],
+    );
+    for (const region of plotted.regions) {
+      const probe = solveCavity(design, true, (region.start + region.end) / 2, { benchOnly: true });
+      for (const axis of ['T', 'S']) {
+        assert.equal(probe.axes[axis].probe.n, region.n);
+        assert.equal(probe.axes[axis].probe.medium, region.type);
+        close(probe.axes[axis].probe.w, region.midpointRadii[axis]);
+      }
+    }
+    return plotted;
+  });
+  assert.notEqual(results[0].regions[0].n, results[1].regions[0].n);
+  assert.notEqual(results[0].regions[0].midpointRadii.T, results[1].regions[0].midpointRadii.T);
+});

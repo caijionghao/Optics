@@ -422,6 +422,8 @@ dialog .panel-header { border-bottom: 1px solid var(--line); }
 
 .cavity-plot { display: block; width: 100%; background: var(--bench-bg); }
 .cavity-plot text { fill: var(--muted); font: 11px var(--mono); }
+.cavity-media caption { text-align: left; padding-block: 4px; font-size: 12px; font-weight: 650; color: var(--text); }
+#c-materials:empty { display: none; }
 .cavity-legend { padding: 8px 0; gap: 18px; }
 .cavity-legend span::before { content: ''; display: inline-block; vertical-align: middle; width: 20px; margin-right: 5px; border-top: 2px solid var(--accent); }
 .cavity-legend span + span::before { border-color: var(--violet); border-top-style: dashed; }
