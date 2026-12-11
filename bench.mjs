@@ -67,7 +67,7 @@ function line(x1, y1, x2, y2, attributes) {
   return `<line x1="${coordinate(x1)}" y1="${coordinate(y1)}" x2="${coordinate(x2)}" y2="${coordinate(y2)}" ${attributes}/>`;
 }
 
-function defaultView({ system, mode, result }) {
+function defaultView({ system, mode, result, travelRanges = [] }) {
   const sourceZ = finite(system?.source?.z) ? system.source.z : 0;
   let minZ = sourceZ;
   let maxZ = Math.max(sourceZ + 1, finite(system?.endZ) ? system.endZ : sourceZ + 500);
@@ -78,6 +78,10 @@ function defaultView({ system, mode, result }) {
     minZ = Math.min(minZ, element.z);
     const length = element.type === 'gradient' ? element.gradientLength : element.thickness;
     maxZ = Math.max(maxZ, element.z + (finite(length) ? Math.max(0, length) : 0));
+  }
+  for (const { min, max } of travelRanges) {
+    minZ = Math.min(minZ, min);
+    maxZ = Math.max(maxZ, max);
   }
   if (mode === 'ray') {
     minZ = Math.min(minZ, result?.left ?? minZ);
@@ -208,7 +212,7 @@ function detectorMarkup(detector, scales) {
     ${line(position, top, position, bottom, 'stroke="var(--bench-cyan)" opacity=".55" stroke-dasharray="3 4"')}
     ${line(position, high, position, low, 'stroke="var(--bench-cyan)" stroke-width="4" stroke-linecap="round"')}
     <text class="bench-annotation" x="${clamp(position - 8, left + 10, right - 43)}" y="${top + 17}" fill="var(--bench-cyan)" text-anchor="end">Detector</text>
-    <title>Detector Ø ${formatTick(detector.diameter, .01)} mm at z = ${formatTick(detector.z, .01)} mm</title></g>`;
+    <title>Detector Ø ${formatTick(detector.diameter, .01)} mm at z = ${formatTick(detector.z, .01)} mm. Drag to move.</title></g>`;
 }
 
 function focusMarkup(system, mode, output, scales, outputY) {
@@ -356,6 +360,28 @@ function regionMarkup(system, regions, scales, clipId) {
   }).join('');
 }
 
+function travelRangeMarkup(system, ranges, scales) {
+  if (!ranges?.length) return '';
+  const { x, left, right, top, bottom } = scales;
+  const slot = Math.min(20, (bottom - top - 48) / ranges.length);
+  return ranges.map(({ id, min, max }, index) => {
+    const start = clamp(x(min), left, right);
+    const end = clamp(x(max), left, right);
+    if (end <= start) return '';
+    const y = bottom - 30 - slot * (index + 1);
+    const height = Math.max(0.5, slot - Math.min(4, slot / 3));
+    const optic = system.elements.find((element) => element.id === id);
+    const name = optic?.name ?? opticNames[optic?.type] ?? 'Optic';
+    const title = `${name} travel: ${min} to ${max} mm`;
+    const text = slot >= 15 && end - start >= name.length * 5.7 + 10
+      ? `<text class="bench-annotation" x="${(start + end) / 2}" y="${y + height / 2}" text-anchor="middle" dominant-baseline="central" fill="${colors.amber}">${escapeText(name)}</text>` : '';
+    return `<g class="bench-travel-range" data-range-optic="${escapeText(id)}" data-min="${min}" data-max="${max}">
+      <rect x="${start}" y="${y}" width="${end - start}" height="${height}" fill="${colors.amber}" fill-opacity=".19"/>
+      ${line(start, y, start, y + height, `stroke="${colors.amber}"`)}${line(end, y, end, y + height, `stroke="${colors.amber}"`)}
+      ${text}<title>${escapeText(title)}</title></g>`;
+  }).join('');
+}
+
 function opticsMarkup(system, selectedId, view, scales, mode, movableIds) {
   const elements = (system.elements ?? []).filter(({ type }) => mode === 'ray' || !['reflectingMirror', 'apertureStop'].includes(type));
   const { names = true, focalLengths = true } = system.display ?? {};
@@ -421,7 +447,7 @@ function opticsMarkup(system, selectedId, view, scales, mode, movableIds) {
     const highlightBottom = Math.min(bottom - 1, cy + hitHalfHeight);
     const highlight = movable && highlightBottom > highlightTop ? `<rect class="bench-fit-highlight"
       x="${hitLeft}" y="${highlightTop}" width="${hitWidth}" height="${highlightBottom - highlightTop}"
-      rx="5" fill="${colors.amber}" fill-opacity=".12" stroke="${colors.amber}" stroke-width="1.5" stroke-dasharray="4 3"/>` : '';
+      rx="5" fill="${colors.amber}" fill-opacity="${physicalScale ? 0 : .12}" stroke="${colors.amber}" stroke-width="1.5" stroke-dasharray="4 3"/>` : '';
     const shape = stop ? apertureStopMarkup(cx, cy, extent, top, bottom, selected)
       : opticShape(element, cx, cy, extent, selected, pxPerMm, physicalScale, mediumColor);
     return `<g class="bench-optic" tabindex="0" role="button" aria-label="${escapeText(title)}" aria-pressed="${selected}" data-optic-id="${escapeText(element.id)}">
@@ -437,13 +463,13 @@ function opticsMarkup(system, selectedId, view, scales, mode, movableIds) {
  * Draws the meridional plot. The host owns the model and simulation results.
  * Pointer callbacks report axial positions in mm.
  */
-export function createBench(container, { onSelect, onSelectDetector, onMove, onMoveEnd } = {}) {
+export function createBench(container, { onSelect, onSelectDetector, onMoveDetector, onMove, onMoveEnd } = {}) {
   const svg = document.createElementNS(svgNS, 'svg');
   const clipId = `optics-plot-${++nextBenchId}`;
   svg.setAttribute('class', 'optics-plot-svg');
   svg.setAttribute('role', 'group');
   svg.setAttribute('tabindex', '0');
-  svg.setAttribute('aria-label', 'Interactive optical bench. Scroll to zoom, drag empty space to pan, or drag an optic to move it.');
+  svg.setAttribute('aria-label', 'Interactive optical bench. Scroll to zoom, drag empty space to pan, or drag an optic or detector to move it.');
   Object.assign(svg.style, {
     display: 'block',
     width: '100%',
@@ -462,10 +488,11 @@ export function createBench(container, { onSelect, onSelectDetector, onMove, onM
 
   function draw() {
     const focusedOptic = document.activeElement?.getAttribute('data-optic-id');
+    const focusedDetector = svg.contains(document.activeElement) && document.activeElement.matches('.bench-detector');
     const view = viewOverride ?? drag?.view ?? defaultView(state);
     const scales = makeScales(view, width, height);
     const { left, right, top, bottom } = scales;
-    const { system, mode, result, selectedId, movableIds } = state;
+    const { system, mode, result, selectedId, movableIds, travelRanges } = state;
     const { grid, labels } = gridMarkup(view, scales, mode);
     const optics = opticsMarkup(system, selectedId, view, scales, mode, movableIds);
     const data = mode === 'ray'
@@ -481,17 +508,20 @@ export function createBench(container, { onSelect, onSelectDetector, onMove, onM
         .bench-y-optic [fill]:not([fill="none"]) { fill-opacity: .18; }
         .bench-optic { cursor: ew-resize; outline: none; }
         .bench-optic:hover .bench-hit, .bench-optic:focus-visible .bench-hit { fill: var(--bench-hit); stroke: var(--bench-hit-edge); }
-        .bench-detector { cursor: pointer; }
+        .bench-detector { cursor: ew-resize; }
         .bench-detector:hover .bench-detector-hit, .bench-detector:focus-visible .bench-detector-hit { fill: var(--bench-hit); stroke: var(--bench-hit-edge); }
       </style>
       <rect x="${left}" y="${top}" width="${right - left}" height="${bottom - top}" fill="none" stroke="${colors.grid}"/>
       <g clip-path="url(#${clipId})">
-        ${regionMarkup(system, result?.regions, scales, clipId)}${grid}${data}${focusMarkup(system, mode, result?.output, scales, result?.outputY)}
-        ${detectorMarkup(mode === 'ray' && collectionDetector(system), scales)}${sourceMarkup(system, mode, scales)}${optics}
+        ${regionMarkup(system, result?.regions, scales, clipId)}${grid}${travelRangeMarkup(system, travelRanges, scales)}
+        ${data}${focusMarkup(system, mode, result?.output, scales, result?.outputY)}
+        ${sourceMarkup(system, mode, scales)}${optics}${detectorMarkup(mode === 'ray' && collectionDetector(system), scales)}
       </g>${labels}`;
     if (focusedOptic !== null && focusedOptic !== undefined) {
       Array.from(svg.querySelectorAll('[data-optic-id]'))
         .find(node => node.getAttribute('data-optic-id') === focusedOptic)?.focus({ preventScroll: true });
+    } else if (focusedDetector) {
+      svg.querySelector('.bench-detector')?.focus({ preventScroll: true });
     }
   }
 
@@ -546,21 +576,23 @@ export function createBench(container, { onSelect, onSelectDetector, onMove, onM
   }, { passive: false });
 
   svg.addEventListener('pointerdown', event => {
-    if (event.button !== 0 || drag || event.target.closest('.bench-detector')) return;
+    if (event.button !== 0 || drag) return;
+    const detector = !!event.target.closest('.bench-detector');
     const element = opticFromTarget(event.target);
     const view = viewOverride ?? defaultView(state);
     const point = eventPoint(event);
+    const startZ = detector ? collectionDetector(state.system).z : element?.z;
     drag = {
-      element,
+      element, detector,
       pointerId: event.pointerId,
       start: point,
-      startZ: element?.z,
+      startZ,
       view,
-      lastZ: element?.z,
+      lastZ: startZ,
       moved: false,
     };
     svg.setPointerCapture(event.pointerId);
-    svg.style.cursor = element ? 'ew-resize' : 'grabbing';
+    svg.style.cursor = element || detector ? 'ew-resize' : 'grabbing';
     if (element) onSelect?.(element.id);
   });
 
@@ -571,12 +603,13 @@ export function createBench(container, { onSelect, onSelectDetector, onMove, onM
     drag.moved = true;
     const { toZ, toY } = makeScales(drag.view, width, height);
     const dz = toZ(point.x) - toZ(drag.start.x);
-    if (drag.element) {
+    if (drag.element || drag.detector) {
       const step = event.shiftKey ? 1 : .1;
       const z = coordinate(Math.round((drag.startZ + dz) / step) * step);
       if (z !== drag.lastZ) {
         drag.lastZ = z;
-        onMove?.(drag.element.id, z);
+        if (drag.detector) onMoveDetector?.(z);
+        else onMove?.(drag.element.id, z);
       }
     } else {
       const dy = toY(point.y) - toY(drag.start.y);
@@ -595,7 +628,10 @@ export function createBench(container, { onSelect, onSelectDetector, onMove, onM
     const finished = drag;
     drag = null;
     svg.style.cursor = 'grab';
-    if (finished.element && finished.moved) {
+    if (finished.detector) {
+      if (finished.moved) draw();
+      else if (event.type === 'pointerup') onSelectDetector?.();
+    } else if (finished.element && finished.moved) {
       viewOverride ??= finished.view;
       onMoveEnd?.(finished.element.id, finished.lastZ);
     }
@@ -604,24 +640,26 @@ export function createBench(container, { onSelect, onSelectDetector, onMove, onM
   svg.addEventListener('pointerup', endDrag);
   svg.addEventListener('pointercancel', endDrag);
   svg.addEventListener('lostpointercapture', endDrag);
-  svg.addEventListener('click', event => {
-    if (event.target.closest('.bench-detector')) onSelectDetector?.();
-  });
   svg.addEventListener('keydown', event => {
     const element = opticFromTarget(event.target);
-    if (event.target.closest('.bench-detector') && (event.key === 'Enter' || event.key === ' ')) {
+    const detector = event.target.closest('.bench-detector');
+    if (detector && (event.key === 'Enter' || event.key === ' ')) {
       event.preventDefault();
       onSelectDetector?.();
     } else if (element && (event.key === 'Enter' || event.key === ' ')) {
       event.preventDefault();
       onSelect?.(element.id);
-    } else if (element && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+    } else if ((element || detector) && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
       event.preventDefault();
       const direction = event.key === 'ArrowLeft' ? -1 : 1;
-      const z = coordinate(element.z + direction * (event.shiftKey ? 5 : .5));
-      onSelect?.(element.id);
-      onMove?.(element.id, z);
-      onMoveEnd?.(element.id, z);
+      const startZ = detector ? collectionDetector(state.system).z : element.z;
+      const z = coordinate(startZ + direction * (event.shiftKey ? 5 : .5));
+      if (detector) onMoveDetector?.(z);
+      else {
+        onSelect?.(element.id);
+        onMove?.(element.id, z);
+        onMoveEnd?.(element.id, z);
+      }
     } else if (event.key === '+' || event.key === '=') {
       event.preventDefault();
       zoom(1.25);

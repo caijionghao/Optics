@@ -477,6 +477,54 @@ test('ray optimization moves the mirror and lens to improve collection at a fixe
   close(traceCollection3D(result.model).output.collectionEfficiency, result.output.collectionEfficiency);
 });
 
+test('ray optimization refines an interior maximum at ordinary collection efficiencies', () => {
+  const lens = { id: 'lens', type: 'thinLens', z: 120, diameter: 40, focalLength: 50 };
+  const input = model({ elements: [lens], source: { detectorZ: 240, detectorDiameter: 2, rayCount: 31 } });
+  const efficiencyAt = (z) => traceCollection3D({ ...input, elements: [{ ...lens, z }] }).output.collectionEfficiency;
+  const result = fitSystem(input, { mode: 'ray', variables: [{ id: 'lens', field: 'z', min: 67, max: 78 }] });
+  assert.equal(result.achieved, true);
+  const position = result.model.elements[0].z;
+  assert.ok(position > 67 && position < 78);
+  assert.ok(result.output.collectionEfficiency < .03);
+  assert.ok(result.output.collectionEfficiency >= efficiencyAt(position - .02));
+  assert.ok(result.output.collectionEfficiency >= efficiencyAt(position + .02));
+});
+
+test('ray optimization honors bounds when the starting position has higher efficiency outside them', () => {
+  const lens = { id: 'lens', type: 'thinLens', z: 71.2, diameter: 40, focalLength: 50 };
+  const input = model({ elements: [lens], source: { detectorZ: 240, detectorDiameter: 2, rayCount: 31 } });
+  const result = fitSystem(input, { mode: 'ray', variables: [{ id: 'lens', field: 'z', min: 80, max: 90 }] });
+  assert.equal(result.achieved, true);
+  assert.equal(result.changed, true);
+  assert.equal(result.improved, false);
+  assert.equal(result.model.elements[0].z, 80);
+  assert.ok(result.output.collectionEfficiency < result.baseline);
+});
+
+test('ray optimization resolves a narrow feasible gap without requiring unrelated skipped optics', () => {
+  const lens = { id: 'lens', type: 'thinLens', z: 80, diameter: 40, focalLength: 50 };
+  const before = { id: 'before', type: 'window', z: 99, thickness: 21.00003, n: 1.46, diameter: 40 };
+  const after = { ...before, id: 'after', z: 120.00009, thickness: 12 };
+  const unused = { ...lens, id: 'unused', z: 520 };
+  const input = model({ elements: [lens, before, after, unused], source: { detectorZ: 240, detectorDiameter: 2 } });
+  assert.match(traceCollection3D(input).warnings.join(' '), /beyond the end.*was skipped/);
+  const result = fitSystem(input, { mode: 'ray', variables: [{ id: 'lens', field: 'z', min: 110, max: 130 }] });
+  assert.equal(result.achieved, true);
+  const position = result.model.elements[0].z;
+  assert.ok(position >= before.z + before.thickness && position <= after.z);
+  assert.ok(result.output.collectionEfficiency > 0);
+  assert.equal(result.model.elements.at(-1).z, unused.z);
+});
+
+test('zero efficiency is a successful optimization when every feasible position blocks collection', () => {
+  const input = model({ elements: [{ id: 'stop', type: 'apertureStop', z: 100, diameter: .01 }],
+    source: { y: 20, detectorZ: 200, detectorDiameter: .01 } });
+  const result = fitSystem(input, { mode: 'ray', variables: [{ id: 'stop', field: 'z', min: 95, max: 105 }] });
+  assert.equal(result.achieved, true);
+  assert.equal(result.changed, false);
+  assert.equal(result.output.collectionEfficiency, 0);
+});
+
 test("vignetted rays and geometrically invalid elements report their outcome", () => {
   const small = { id: "pinhole", type: "thinLens", z: 100, focalLength: 50, diameter: 0.1 };
   const invalid = { type: "biConvex", z: 120, r1: 10, r2: -10, diameter: 60 };

@@ -1,0 +1,458 @@
+import {
+  cavityTypes,
+  cavityOptic,
+  defaultCavity,
+  readCavity,
+  solveCavity,
+  fitCavity,
+  moveOptics,
+  cavityMaterials,
+  cavityPlate,
+  isCavityPlate,
+  isCavityMirror,
+} from './cavity.mjs';
+import { createCavityBench } from './cavity-bench.mjs';
+import { icon } from './icons.mjs';
+
+const axes = ['T', 'S'];
+const fmt = (x) => Number(x.toPrecision(5)).toString();
+const field = (label, key, value, unit = '') =>
+  `<label class="field"><span class="field-label">${label}</span><span class="field-box"><input type="number" step="any" data-cfield="${key}" value="${value ?? ''}"><span class="field-unit">${unit}</span></span></label>`;
+const option = (key, name, current) =>
+  `<option value="${key}" ${key === current ? 'selected' : ''}>${name}</option>`;
+const select = (label, key, options) =>
+  `<label class="field"><span class="field-label">${label}</span><span class="field-box"><select data-cselect="${key}">${options}</select></span></label>`;
+const panel = (title, body) =>
+  `<section class="panel"><div class="panel-header"><h2>${title}</h2></div><div class="inspector-content fields">${body}</div></section>`;
+const legend = '<div class="legend cavity-legend"><span>T · Tangential</span><span>S · Sagittal</span></div>';
+const tiltPlanes = { T: 'Horizontal (T)', S: 'Vertical (S)' };
+
+function plot(
+  series,
+  { xmin, xmax, ymin, ymax, xlabel, ylabel, stableBand = false, regions = [], waists = [], stations = [] },
+) {
+  const x = (v) => 72 + (560 * (v - xmin)) / (xmax - xmin),
+    y = (v) => 195 - (164 * (v - ymin)) / (ymax - ymin);
+  const ticks = Array.from({ length: 5 }, (_, i) => i / 4);
+  return `<svg class="cavity-plot" viewBox="0 0 655 240" role="img" aria-label="${ylabel} against ${xlabel}">
+    <text x="12" y="16">${ylabel}</text>
+    ${regions.map(([start, end, n]) => `<rect x="${x(start)}" y="31" width="${x(end) - x(start)}" height="164" fill="var(--bench-glass)" opacity=".12"><title>Dielectric · n = ${fmt(n)}</title></rect>`).join('')}
+    ${stableBand ? `<rect x="72" y="${y(1)}" width="560" height="${y(-1) - y(1)}" fill="var(--accent)" opacity=".12"/>` : ''}
+    ${ticks.map((t) => `<line x1="72" x2="632" y1="${y(ymin + t * (ymax - ymin))}" y2="${y(ymin + t * (ymax - ymin))}" stroke="var(--line)"/><text x="66" y="${y(ymin + t * (ymax - ymin)) + 4}" text-anchor="end">${fmt(ymin + t * (ymax - ymin))}</text><text x="${72 + t * 560}" y="214" text-anchor="middle">${fmt(xmin + t * (xmax - xmin))}</text>`).join('')}
+    ${series
+      .map((points, i) => {
+        let move = true;
+        const d = [];
+        for (const [z, v] of points) {
+          if (!Number.isFinite(v)) {
+            move = true;
+            continue;
+          }
+          d.push((move ? 'M' : 'L') + x(z).toFixed(2) + ' ' + y(v).toFixed(2));
+          move = false;
+        }
+        return `<path d="${d.join(' ')}" fill="none" stroke="var(--${i ? 'violet' : 'accent'})" stroke-width="2.3" ${i ? 'stroke-dasharray="6 3"' : ''}/>`;
+      })
+      .join('')}
+    ${stations.map((s) => `<line x1="${x(s.z)}" x2="${x(s.z)}" y1="31" y2="195" stroke="var(--bench-axis)" stroke-dasharray="2 5" opacity=".6"><title>${cavityTypes[s.type]} · ${fmt(s.z)} mm</title></line>`).join('')}
+    ${waists.flatMap((list, i) => list.map((w) => `<circle cx="${x(w.z)}" cy="${y(w.w)}" r="3.5" fill="var(--panel)" stroke="var(--${i ? 'violet' : 'accent'})" stroke-width="2"><title>${axes[i]} waist · ${fmt(w.w)} µm at ${fmt(w.z)} mm</title></circle>`)).join('')}
+    <text x="352" y="235" text-anchor="middle">${xlabel}</text></svg>`;
+}
+
+export function createCavityView(root) {
+  let model = defaultCavity(),
+    selected = 1,
+    mapIndex = 2,
+    probeZ = 100,
+    mapMin = 100,
+    mapMax = 600,
+    view = 'w',
+    notice = '';
+  const travel = new Map();
+  const target = { z: 100, T: 200, S: null, dz: 1, dw: 2 };
+  const get = (id) => root.querySelector('#' + id);
+  let solution;
+  const bench = createCavityBench({
+    onSelect(index) {
+      selectOptic(index);
+      return model.elements[index].z;
+    },
+    onMove(index, z) {
+      const optic = model.elements[index];
+      const farMirror = model.trip === 'standing' && isCavityMirror(optic) && optic.z === model.length;
+      const next = farMirror ? Math.max(0.1, z) : Math.max(0, Math.min(model.length, z));
+      if (next === optic.z) return;
+      model = moveOptics(model, new Map([[index, next]]));
+      notice = '';
+      updatePositionFields();
+      get('c-fit-result').textContent = '';
+      output(false);
+    },
+    onMoveEnd() {
+      output();
+    },
+  });
+  const observer = new ResizeObserver(() => {
+    if (solution && bench.svg.clientWidth) bench.draw(model, solution, selected, travel);
+  });
+  observer.observe(bench.svg);
+
+  function settings() {
+    return `<div class="cavity-settings-grid">
+      ${field('Target vacuum wavelength', 'wavelength', model.wavelength, 'nm')}
+      ${select('Round trip', 'trip', option('standing', 'Standing wave', model.trip) + option('ring', 'Ring', model.trip))}
+      ${field(model.trip === 'ring' ? 'Ring perimeter' : 'One-way length', 'length', model.length, 'mm')}
+      ${field('Preview launch waist', 'seed', model.seed, 'µm')}
+      </div><p class="help">The target wavelength drives the two-axis Gaussian ABCD calculation and material dispersion.
+      ${model.trip === 'ring' ? 'Include the return leg in the ring perimeter.' : 'The end mirrors define the outward and return passes.'}</p>`;
+  }
+
+  function plateDetails(o) {
+    const p = cavityPlate(o, model.wavelength);
+    if (p.error) return `${cavityMaterials[o.material]} · ${p.error}`;
+    const base = `${cavityMaterials[o.material]} · n(${fmt(model.wavelength)} nm) = ${fmt(p.n)}
+      · ${tiltPlanes[p.plane]} · ${fmt(p.incidence)}° incidence · ${fmt(p.refraction)}° inside`;
+    if (o.type === 'brewster') {
+      return `${base} · ${o.cut == null ? 'Ideal cut' : 'Fixed cut'} ${fmt(p.refraction)}°
+        (face normal to rod axis) · θ<sub>B</sub> ${fmt(p.brewster)}° · ${fmt(p.length)} mm in crystal`;
+    }
+    return `${base} · ${o.type === 'window' ? fmt(o.length) + ' mm normal thickness · ' : ''}${fmt(p.length)} mm in material`;
+  }
+
+  function opticsList() {
+    return (
+      model.elements
+        .map((o, i) => ({ o, i }))
+        .sort((a, b) => a.o.z - b.o.z)
+        .map(({ o, i }) => {
+          const plate = isCavityPlate(o);
+          const details = plate
+            ? plateDetails(o)
+            : o.type === 'lens'
+              ? `f = ${fmt(o.focal)} mm`
+              : o.type === 'flat'
+                ? 'Plane surface'
+                : `R = ${fmt(o.radius)} mm · ${fmt(o.angle)}° incidence`;
+          return `<div class="optic-row ${selected === i ? 'active' : ''}"><button type="button" class="optic-link"
+        data-coptic="${i}" aria-pressed="${selected === i}">
+        <span class="optic-symbol">${icon(plate ? 'window' : isCavityMirror(o) ? 'mirror' : 'lens', 17)}</span>
+        <span><strong>${i + 1} · ${cavityTypes[o.type]}</strong><small>${details}</small></span>
+        <span class="optic-position">${fmt(o.z)} mm</span></button></div>`;
+        })
+        .join('') || '<p class="help">Add an optic to start building the cavity.</p>'
+    );
+  }
+
+  function editor() {
+    const e = model.elements[selected];
+    const types = Object.entries(cavityTypes);
+    return `${e ? `<strong>${selected + 1} · ${cavityTypes[e.type]}</strong>` : '<p class="help">Select an optic on the bench or in the list.</p>'}
+      ${
+        e
+          ? `${select('Element type', 'type', types.map(([k, n]) => option(k, n, e.type)).join(''))}
+      <div class="field-grid">${field('Position', 'z', e.z, 'mm')}
+      ${['mirror', 'cylinderT', 'cylinderS'].includes(e.type) ? field('Radius (+ concave)', 'radius', e.radius, 'mm') : ''}
+      ${['mirror', 'cylinderT', 'cylinderS', 'crystal', 'window'].includes(e.type) ? field('Incidence from normal', 'angle', e.angle, '°') : ''}
+      ${e.type === 'lens' ? field('Focal length', 'focal', e.focal, 'mm') : ''}
+      ${
+        isCavityPlate(e)
+          ? field(
+              e.type === 'window' ? 'Normal thickness' : 'Internal path length',
+              'opticLength',
+              e.length,
+              'mm',
+            ) +
+            (e.material === 'custom' ? field('Refractive index', 'index', e.index) : '') +
+            (e.type === 'brewster' ? field('Fixed cut from normal to rod axis', 'cut', e.cut, '°') : '')
+          : ''
+      }</div>
+      ${
+        isCavityPlate(e)
+          ? select(
+              'Material',
+              'material',
+              Object.entries(cavityMaterials)
+                .map(([k, label]) => option(k, label, e.material))
+                .join(''),
+            ) +
+            select(
+              'Incidence plane',
+              'plane',
+              Object.entries(tiltPlanes)
+                .map(([k, label]) => option(k, label, e.plane))
+                .join(''),
+            )
+          : ''
+      }
+      ${e.type === 'brewster' ? '<p class="help">Leave the cut blank for ideal Brewster incidence at the target wavelength. A fixed cut keeps the internal ray along the rod axis. The face normal and ray define the plane of incidence.</p>' : ''}`
+          : ''
+      }
+      ${e ? '<div><button class="button quiet" data-caction="remove">Remove optic</button></div>' : ''}`;
+  }
+  function fitFields() {
+    return `<div class="field-grid">${field('Round-trip position', 'target-z', target.z, 'mm')}${field('Position tolerance', 'target-dz', target.dz, 'mm')}
+      ${field('T waist radius', 'target-T', target.T, 'µm')}${field('S waist radius', 'target-S', target.S, 'µm')}${field('Radius tolerance', 'target-dw', target.dw, 'µm')}</div>
+      <p class="help">Leave an axis blank to fit only the other. Select optics and set their position bounds in mm.</p>
+      ${model.elements
+        .map((o, i) => {
+          const fixed =
+            model.trip === 'standing' &&
+            o.z === 0 &&
+            ['flat', 'mirror', 'cylinderT', 'cylinderS'].includes(o.type);
+          if (fixed) travel.delete(i);
+          const v = travel.get(i);
+          return `<div class="fit-variable"><label class="display-option"><input type="checkbox" data-move="${i}" ${fixed ? 'disabled' : ''} ${v ? 'checked' : ''}>${i + 1} · ${cavityTypes[o.type]}${fixed ? ' · path origin' : ''}</label>
+        ${v ? `<div class="field-grid">${field('Minimum', 'min-' + i, v.min, 'mm')}${field('Maximum', 'max-' + i, v.max, 'mm')}</div>` : ''}</div>`;
+        })
+        .join('')}
+      <button class="button primary" data-caction="fit">Fit cavity waist</button><div id="c-fit-result" role="status"></div>`;
+  }
+  function updatePositionFields() {
+    const length = root.querySelector('[data-cfield="length"]');
+    const position = root.querySelector('[data-cfield="z"]');
+    length.value = model.length;
+    if (position) {
+      position.value = model.elements[selected].z;
+      position.setCustomValidity('');
+    }
+    const scan = root.querySelector('[data-cselect="mapIndex"]');
+    model.elements.forEach((optic, i) => {
+      scan.options[i].textContent = `${i + 1} · ${cavityTypes[optic.type]} (${fmt(optic.z)} mm)`;
+    });
+  }
+
+  function selectOptic(index) {
+    if (selected === index) return;
+    selected = index;
+    get('c-editor').innerHTML = editor();
+    get('c-optics-list').innerHTML = opticsList();
+    if (solution) bench.draw(model, solution, selected, travel);
+  }
+
+  function output(updateMap = true) {
+    const result = solveCavity(model, true, probeZ);
+    solution = result;
+    bench.draw(model, result, selected, travel);
+    get('c-optics-list').innerHTML = opticsList();
+    get('c-wavelength').textContent = `${fmt(model.wavelength)} nm`;
+    const unstable = axes.filter((a) => !result.axes[a].stable);
+    const error =
+      result.error ||
+      (unstable.length
+        ? `No unique confined round-trip mode on ${unstable.join(' and ')}. Adjust mirror spacing, curvature or tilt until both traces lie inside the stable band.`
+        : '');
+    const regions = result.regions;
+    const probe = result.axes.T.probe;
+    get('c-probe-result').textContent = probe
+      ? 'n = ' +
+        fmt(probe.n) +
+        ' · ' +
+        axes
+          .map((axis) => {
+            const { w, curvature } = result.axes[axis].probe;
+            const radius = Math.abs(curvature) < 1e-14 ? '∞' : fmt(1 / curvature) + ' mm';
+            return axis + ' beam radius = ' + fmt(w) + ' µm, R = ' + radius;
+          })
+          .join(' · ')
+      : 'Choose a position within the displayed path.';
+    const series = axes.map((a) => result.axes[a].samples.map((p) => [p.z, p[view]]));
+    const values = series
+      .flat()
+      .map((p) => p[1])
+      .filter(Number.isFinite);
+    let ymin = 0,
+      ymax = 0;
+    for (const value of values) {
+      ymin = Math.min(ymin, value);
+      ymax = Math.max(ymax, value);
+    }
+    get('c-propagation').innerHTML =
+      `${error ? `<p class="fit-status fit-error" role="alert">${error} Showing propagation from the ${model.seed} µm launch waist on ${unstable.join(' and ')}.${result.error ? ' The preview follows the valid forward path in air after the last usable optic.' : ''}</p>` : '<p class="fit-status">Stable resonator on both axes</p>'}
+      ${legend}${plot(series, { xmin: 0, xmax: result.length, ymin: ymin * 1.05, ymax: ymax * 1.05 || (ymin ? 0 : 1), xlabel: 'Round-trip path (mm)', ylabel: view === 'w' ? 'Beam radius w (µm)' : 'Wavefront curvature 1/R (mm⁻¹)', regions, stations: result.stations, waists: view === 'w' ? axes.map((a) => result.axes[a].waists) : [] })}
+      <p class="help">Shaded intervals mark crystals and windows. ${view === 'w' ? 'Radius is measured at 1/e² intensity.' : 'Zero curvature is a plane wavefront. Positive curvature indicates divergence.'}</p>`;
+    get('c-waists').innerHTML =
+      axes
+        .map((a) => {
+          const r = result.axes[a];
+          return `<div><strong>${a} · ${r.stable ? 'Cavity' : 'Preview'} waists (${r.waists.length})</strong><p class="help">${r.waists.length ? r.waists.map((w) => `${fmt(w.w)} µm at ${fmt(w.z)} mm · n = ${fmt(w.n)}`).join('<br>') : 'No waist along this path.'}</p></div>`;
+        })
+        .join('') +
+      '<p class="help">Positions count distance traveled. A standing wave can visit the same physical waist on both passes.</p>';
+    if (!updateMap) return;
+    const sweep = [[], []];
+    if (mapMax > mapMin && model.elements[mapIndex])
+      for (let i = 0; i <= 120; i++) {
+        const z = mapMin + ((mapMax - mapMin) * i) / 120;
+        const trial = moveOptics(model, new Map([[mapIndex, z]]));
+        const r = solveCavity(trial, false);
+        axes.forEach((a, j) => sweep[j].push([z, r.error ? NaN : r.axes[a].trace]));
+      }
+    const traces = sweep
+      .flat()
+      .map((p) => Math.abs(p[1]))
+      .filter(Number.isFinite);
+    const limit = Math.max(1.25, ...traces) * 1.02;
+    get('c-map').innerHTML =
+      mapMax > mapMin && model.elements[mapIndex]
+        ? legend +
+          plot(sweep, {
+            xmin: mapMin,
+            xmax: mapMax,
+            ymin: -limit,
+            ymax: limit,
+            xlabel: 'Scanned optic position (mm)',
+            ylabel: 'Half trace (A + D)/2',
+            stableBand: true,
+          })
+        : '<p class="help">Select an optic and enter increasing scan limits.</p>';
+    get('c-trace').textContent = axes
+      .map((a) => a + ' = ' + (result.error ? '—' : fmt(result.axes[a].trace)))
+      .join('   ·   ');
+  }
+  function render() {
+    root.innerHTML = `<div class="cavity-settings">${panel('Cavity settings', settings())}</div>
+      <div class="main-column">
+      <section class="panel cavity-bench-panel"><div class="panel-header"><h2>Optical bench</h2><strong id="c-wavelength"></strong></div>
+        <div id="c-bench"></div><div class="cavity-bench-caption"><span>Unfolded path (mm)</span><span>Drag an optic to move it</span></div></section>
+      <section class="panel cavity-list-panel"><div class="panel-header"><h2>Optical elements</h2><button class="button primary compact" type="button" data-caction="add">${icon('plus', 14)} Add optic</button></div><div class="optic-list" id="c-optics-list"></div></section>
+      ${panel('Round-trip propagation', select('Plot', 'view', option('w', 'Beam radius', view) + option('curvature', 'Wavefront curvature', view)) + '<div id="c-propagation"></div>' + field('Inspect path position', 'probeZ', probeZ, 'mm') + '<p class="help" id="c-probe-result"></p>')}
+      ${panel('Waists along the path', '<div id="c-waists" class="fields"></div>')}
+      ${panel(
+        'Stability map',
+        select(
+          'Scanned optic',
+          'mapIndex',
+          model.elements.map((o, i) => option(i, `${i + 1} · ${cavityTypes[o.type]}`, mapIndex)).join(''),
+        ) +
+          '<div class="field-grid">' +
+          field('Scan from', 'mapMin', mapMin, 'mm') +
+          field('Scan to', 'mapMax', mapMax, 'mm') +
+          '</div><div id="c-map"></div><strong id="c-trace"></strong><p class="help">Both curves must lie strictly inside the shaded band (−1 to +1). Gaps indicate an invalid layout.</p>',
+      )}</div>
+      <div class="main-column cavity-inspector"><div class="cavity-editor-panel">${panel('Element inspector', '<div id="c-editor" class="fields">' + editor() + '</div>')}</div>${panel('Cavity waist fit', fitFields())}</div>`;
+    get('c-bench').append(bench.svg);
+    updatePositionFields();
+    get('c-fit-result').textContent = notice;
+    output();
+  }
+  root.addEventListener('change', ({ target: el }) => {
+    const { cfield: k, cselect: s, move } = el.dataset;
+    const v = el.valueAsNumber,
+      e = model.elements[selected];
+    if (k?.startsWith('target-')) target[k.slice(7)] = Number.isFinite(v) ? v : null;
+    else if (k?.startsWith('min-') || k?.startsWith('max-')) {
+      const [key, index] = k.split('-');
+      travel.get(+index)[key] = Number.isFinite(v) ? v : null;
+    } else if (move !== undefined) {
+      const i = +move,
+        z = model.elements[i].z;
+      if (el.checked) travel.set(i, { min: Math.max(0, z - model.length / 5), max: z + model.length / 5 });
+      else travel.delete(i);
+    } else if (s === 'trip') model.trip = el.value;
+    else if (s === 'type') {
+      const next = el.value;
+      if (isCavityMirror(e) && isCavityMirror({ type: next })) e.type = next;
+      else if (['crystal', 'brewster'].includes(e.type) && ['crystal', 'brewster'].includes(next)) e.type = next;
+      else model.elements[selected] = cavityOptic(next, e.z);
+    } else if (s === 'material' || s === 'plane') e[s] = el.value;
+    else if (s === 'view') view = el.value;
+    else if (s === 'mapIndex') mapIndex = +el.value;
+    else if (k) {
+      const automaticCut = k === 'cut' && !el.validity.badInput && el.value === '';
+      if (!Number.isFinite(v) && !automaticCut) {
+        el.setCustomValidity('Enter a finite number.');
+        el.reportValidity();
+        return;
+      }
+      if (k === 'probeZ') probeZ = v;
+      else if (k === 'mapMin') mapMin = v;
+      else if (k === 'mapMax') mapMax = v;
+      else {
+        let trial = { ...model, elements: model.elements.map((o) => ({ ...o })) };
+        if (k === 'length') {
+          if (model.trip === 'standing')
+            for (const o of trial.elements) if (o.z === model.length && isCavityMirror(o)) o.z = v;
+          trial.length = v;
+        } else if (k === 'seed' || k === 'wavelength') trial[k] = v;
+        else if (k === 'z') trial = moveOptics(model, new Map([[selected, v]]));
+        else trial.elements[selected][k === 'opticLength' ? 'length' : k] = automaticCut ? null : v;
+        try {
+          model = readCavity(trial);
+        } catch (err) {
+          el.setCustomValidity(err.message);
+          el.reportValidity();
+          return;
+        }
+      }
+    } else return;
+    notice = '';
+    if (!k) {
+      render();
+      return;
+    }
+    get('c-fit-result').textContent = '';
+    if (k.startsWith('target-') || k.startsWith('min-') || k.startsWith('max-')) return;
+    updatePositionFields();
+    output();
+  });
+  root.addEventListener('input', ({ target: el }) => el.setCustomValidity?.(''));
+  root.addEventListener('click', ({ target: el }) => {
+    const button = el.closest('button');
+    if (button?.dataset.coptic != null) {
+      const index = Number(button.dataset.coptic);
+      selectOptic(index);
+      get('c-optics-list').querySelector(`[data-coptic="${index}"]`)?.focus({ preventScroll: true });
+      return;
+    }
+    const action = button?.dataset.caction;
+    if (!action) return;
+    const invalid = root.querySelector('input:invalid');
+    if (action === 'fit' && invalid) {
+      invalid.reportValidity();
+      return;
+    }
+    notice = '';
+    if (action === 'add') {
+      if (model.elements.length >= 60) {
+        get('c-fit-result').textContent = 'The cavity supports up to 60 optics.';
+        return;
+      }
+      selected = model.elements.push(cavityOptic('lens', model.length * 0.25)) - 1;
+    } else if (action === 'remove') {
+      model.elements.splice(selected, 1);
+      selected = Math.max(0, selected - 1);
+      travel.clear();
+      mapIndex = Math.max(0, Math.min(mapIndex, model.elements.length - 1));
+    } else if (action === 'fit') {
+      try {
+        const fit = fitCavity(
+          model,
+          [...travel].map(([index, bounds]) => ({ index, ...bounds })),
+          target,
+        );
+        if (fit) {
+          model = fit;
+          notice = 'Waist fit applied to the cavity prescription.';
+        } else
+          notice = 'No stable cavity waist meeting the specified tolerances was found within these travel bounds.';
+      } catch (err) {
+        notice = err.message;
+      }
+    }
+    render();
+  });
+  return {
+    render,
+    model: () => model,
+    load(raw) {
+      model = readCavity(raw);
+      selected = 0;
+      mapIndex = Math.max(0, model.elements.length - 1);
+      travel.clear();
+      notice = '';
+      mapMin = 0;
+      mapMax = 2 * model.length;
+      render();
+    },
+  };
+}

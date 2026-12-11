@@ -26,7 +26,7 @@ func TestDesktopAssetsAndTheme(t *testing.T) {
 		!strings.Contains(index.Body.String(), `data-desktop data-theme="normal"`) {
 		t.Fatal("expected the embedded app in the normal theme")
 	}
-	for _, module := range []string{"theme.mjs", "app.mjs", "fit-worker.mjs", "medium.mjs", "collection-view.mjs"} {
+	for _, module := range []string{"theme.mjs", "app.mjs", "fit-worker.mjs", "medium.mjs", "collection-view.mjs", "cavity-bench.mjs"} {
 		response := request("GET", origin+"/"+module, "", "")
 		if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/javascript") {
 			t.Errorf("%s did not load as a JavaScript module", module)

@@ -36,10 +36,11 @@
       <div class="mode-switch" role="group" aria-label="Simulation mode">
         <button id="mode-gaussian" aria-pressed="true"></button>
         <button id="mode-ray" aria-pressed="false"></button>
+        <button id="mode-cavity" aria-pressed="false"></button>
       </div>
     </div>
 
-    <div class="workspace-grid">
+    <div class="workspace-grid" id="single-pass">
       <div class="main-column">
         <section class="panel chart-panel" aria-labelledby="chart-title">
           <div class="panel-header chart-header">
@@ -107,6 +108,7 @@
         </section>
       </aside>
     </div>
+    <div class="workspace-grid" id="cavity-design" hidden></div>
     <footer><span>Optics Workbench</span><span id="footer-model">Paraxial Gaussian model</span></footer>
   </main>
 

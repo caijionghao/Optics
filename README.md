@@ -1,6 +1,6 @@
 # Optics Workbench
 
-Interactive Gaussian ABCD propagation and geometric ray tracing for optical bench design.
+Gaussian beam propagation, geometric ray tracing, and two-axis resonator design on an interactive optical bench.
 
 ## Windows desktop app
 
@@ -30,11 +30,11 @@ Use **Environment** to add and edit index boundaries and gradients. Shading defa
 
 Use a **Steering mirror** in Gaussian beam or Ray tracing to represent a fold along the unfolded optical path. For a concave spherical mirror of radius magnitude R at angle θ, the tangential focal length is R cos(θ)/2 and the sagittal focal length is R/(2 cos(θ)). Enable both axes in Gaussian mode to see the split. Ray tracing uses the tangential power as a rotationally symmetric equivalent. A **Reflecting mirror** is a ray-only collector placed strictly behind the source. Its positive curvature radius keeps the concave face toward the source, and it collects reflections traveling toward +z. Opening an earlier project moves any misplaced **Reflecting mirror** behind the source and sets it to face forward. Legacy curved mirrors use axial reflection in 3D ray tracing.
 
-In **Ray tracing → Detector**, set the axial position and clear diameter of the circular detector. You can also click the detector on the 2D bench to open its settings. Place the detector in a gap after the source. Positions beyond the current plot extend the bench, and an empty position follows the plot end. Collection efficiency is the percentage of isotropic emission that reaches the active detector disk. Forward and rear contributions use the same full-sphere denominator and add to the total. The model uses rotationally symmetric surfaces from the X prescription and ideal transmission and reflection. Adjust radial and angular sampling with **Source → Ray resolution**.
+In **Ray tracing → Detector**, set the axial position and clear diameter of the circular detector. Click the detector on the 2D bench to open its settings or drag it to change its position. Place the detector in a gap after the source. Positions beyond the current plot extend the bench, and an empty position follows the plot end. Collection efficiency is the percentage of isotropic emission that reaches the active detector disk. Forward and rear contributions use the same full-sphere denominator and add to the total. The model uses rotationally symmetric surfaces from the X prescription and ideal transmission and reflection. Adjust radial and angular sampling with **Source → Ray resolution**.
 
 The **2D bench** shows a meridional section. Open **3D view** to orbit, zoom, or pan through the optical assembly and sampled rays. Drag to orbit, Shift-drag or right-drag to pan, and scroll to zoom. Two fingers pan and pinch on a touch screen. Solid rays reach the detector and dashed rays fall outside its collection path. **NA and collection** includes optional focus and NA diagnostics for the 2D section.
 
-In **Ray tracing → Optimization**, choose which optics may move and set their travel bounds. The optimizer searches for higher collection efficiency with the source and detector fixed. It reports the starting and best sampled efficiency and applies improvements to the bench.
+In **Ray tracing → Optimization**, choose which optics may move and set their travel bounds. Shaded bands on the 2D bench show the entered bounds. The optimizer samples feasible positions and refines the best layout it finds with the source and detector fixed. It reports the starting and best in-range efficiency, even when the best efficiency is low or when the starting position was outside the requested bounds.
 
 In **Ray tracing → Add optic → Aperture stop**, set the axial position and clear diameter of a centered circular opening. Rays blocked at the stop end there and appear dashed in amber. Compare collection efficiency before and after the stop to gauge geometric rejection. The model covers geometric propagation and clipping. Scatter, diffraction and coating losses are outside its scope.
 
@@ -42,8 +42,31 @@ Open **Ray aberrations** for a transverse ray fan, RMS spot radius, and peak tra
 
 Use **Display** to toggle annotations and shaded index regions. The Gaussian output and fit results report Rayleigh ranges in the output medium. Select an optic and press **Delete** with focus outside an input to remove it.
 
+## Cavity design
+
+Choose **Cavity design** to open a standing-wave resonator with a Brewster crystal. Set the one-way length and place mirrors at both ends, or select **Ring** and specify the full perimeter and at least three fold mirrors. Positions and crystal lengths are physical distances along the unfolded central ray. The model assumes coplanar alignment and isotropic, plane-parallel crystals. Ring geometry supplies the return path by prescription. Absolute mirror orientations, polarization, coating losses, and longitudinal frequency selection are outside this paraxial model.
+
+Set **Target vacuum wavelength** in **Cavity settings**. The two-axis Gaussian ABCD calculation uses this wavelength for beam size and for the refractive index of dispersive materials. The bench shows the outward leg of a standing wave or the full unfolded ring. Drag an optic to move it, use arrow keys while its marker has focus, or click it in the **Optical elements** list to edit its position and prescription. The far mirror of a standing-wave cavity sets the one-way length when moved.
+
+A Brewster crystal has faces oriented to minimize p-polarized reflection at the design incidence. For an isotropic air-to-crystal interface, the external Brewster angle is arctan(n(λ)), measured from the face normal. If the internal ray follows the rod axis, the cut measured from that axis to the face normal is 90° minus the external Brewster angle. Choose horizontal or vertical incidence. Leave the cut blank to update the ideal geometry with wavelength, or enter a fixed cut for a fabricated crystal. In fixed-cut mode, Snell's law gives the incidence required to keep the ray along the rod. The list shows that incidence separately from the ideal Brewster angle. Use a dispersive preset or enter the index at the target wavelength. The BBO preset uses the ordinary index in the scalar paraxial model. [BBO Sellmeier data](https://doi.org/10.1364/OME.8.001410)
+
+The **Tilted window** is a transmitting, plane-parallel plate. Set the thickness normal to the faces, the incidence angle from the normal, and the plane of incidence. Horizontal tilt acts on T by default. The simulator uses Snell's law to calculate the internal path and the separate ABCD propagation in each axis.
+
+The two axes are tangential (T) and sagittal (S). A tilted spherical mirror focuses them differently, and a cylindrical mirror focuses the selected axis. The propagation chart shades crystals and windows and shows the local beam radius or signed wavefront curvature. Circles mark waists. Enter a path position to read both local beam radii and radii of curvature. A waist encountered on both passes has two round-trip positions.
+
+Scan an optic's position in **Stability map**. Both half traces must lie strictly between −1 and +1 for a unique confined mode. Moving a standing-wave end mirror at the far end also changes the one-way length. An unstable axis shows propagation of the specified launch waist. An incomplete layout displays a diagnostic and forward preview.
+
+Use **Cavity waist fit** to select movable optics and enter their travel bounds. Specify the target round-trip position and radius on one or both axes. Both axes must support stable modes, and each requested waist must meet its position and radius tolerances before the fit updates the prescription. Use **Export project** and **Open project** to save and restore cavity designs.
+
+Round-trip order, the T/S convention, and the crystal path-length convention follow the reZonator2 documentation. [Round trips](https://rezonator.orion-project.org/help/trip_type.html) · [Tilted mirrors](https://rezonator.orion-project.org/help/matrix/ElemCurveMirror.html) · [Brewster crystals](https://rezonator.orion-project.org/help/matrix/ElemBrewsterCrystal.html)
+
+## Contributors
+
+- Jionghao Cai directs and maintains the project. [GitHub profile](https://github.com/caijionghao)
+- OpenAI Codex contributed simulator code and tests. [Codex GitHub app](https://github.com/apps/chatgpt-codex-connector)
+
 ## Development
 
-- Run `node --test physics.test.mjs prescription.test.mjs` for the optics regression suite.
+- Run `node --test *.test.mjs` for the optics regression suite.
 - Run `go test .` for the desktop asset server and theme persistence. Rebuild the Windows executable with `sh scripts/build-windows.sh` using Go 1.24 or newer. The published binary was built using Go 1.27.5.
 - See [development notes](DEVELOPMENT_NOTES.md) for optical conventions, verification cases, and the CAD backlog.

@@ -1,12 +1,14 @@
+import { createCavityView } from './cavity-view.mjs';
 import { createBench } from './bench.mjs';
 import { createCollectionView } from './collection-view.mjs';
-import { DEFAULT_WAIST_AREA_OVERLAP, FIT_POSITION_TOLERANCE_MM, collectionDetector, simulateGaussian, traceCollection3D } from './physics.mjs';
+import { DEFAULT_WAIST_AREA_OVERLAP, FIT_POSITION_TOLERANCE_MM, collectionDetector, fitSystem, simulateGaussian, traceCollection3D } from './physics.mjs';
 import { catalog, defaultProject, lightSpeed, numericField, readProject, rearReflectorPosition } from './project.mjs';
 import { axisFields, flipLens, focalLength, hasFocalLength, isBehindSource, materialIndex, materials, mirrorModel, radiiForFocus, refractiveTypes } from './prescription.mjs';
 import { axialProfile, DEFAULT_INDEX_EXPRESSION, isMediumChange, regionColor, validRegionColor } from './medium.mjs';
 import { icon } from './icons.mjs';
 
 const $ = (id) => document.getElementById(id);
+const cavity = createCavityView($('cavity-design'));
 const inspectorTabs = ['source', 'element', 'fit', 'environment', 'display', 'detector'];
 const state = {
   system: defaultProject(),
@@ -19,7 +21,7 @@ const state = {
     overlap: String(100 * DEFAULT_WAIST_AREA_OVERLAP) },
   variables: [],
   fitMessage: null,
-  fitWorker: null,
+  fitRun: null,
   expandedOptics: new Set(),
   result: null,
   compareLensId: null,
@@ -49,7 +51,7 @@ function setButton(id, glyph, label) {
 
 const staticButtons = [
   ['open-project', 'open', 'Open project'], ['save-project', 'save', 'Export project'],
-  ['mode-gaussian', 'wave', 'Gaussian beam'], ['mode-ray', 'rays', 'Ray tracing'],
+  ['mode-gaussian', 'wave', 'Gaussian beam'], ['mode-ray', 'rays', 'Ray tracing'], ['mode-cavity', 'target', 'Cavity design'],
   ['zoom-out', 'minus'], ['zoom-in', 'plus'], ['zoom-reset', 'frame', 'Reset view'],
   ['tab-source', 'source', 'Source'], ['tab-element', 'lens', 'Element'], ['tab-fit', 'target', 'Fit'],
   ['tab-environment', 'globe', 'Environment'], ['tab-display', 'sliders', 'Display'],
@@ -70,6 +72,22 @@ const bench = createBench($('bench'), {
   onSelectDetector() {
     setTab('detector');
     $('inspector-content').querySelector('[data-source="detectorZ"]').focus();
+  },
+  onMoveDetector(z) {
+    const { source } = state.system;
+    const position = Math.max(Number(z.toFixed(2)), Number((source.z + .01).toFixed(2)));
+    if (!Number.isFinite(position) || position <= source.z || position === collectionDetector(state.system).z) return;
+    source.detectorZ = position;
+    state.system.endZ = Math.max(state.system.endZ, position);
+    clearFit();
+    if (state.tab !== 'detector') {
+      setTab('detector');
+    } else {
+      const field = $('inspector-content').querySelector('[data-source="detectorZ"]');
+      field.value = position;
+      field.removeAttribute('aria-invalid');
+      redraw();
+    }
   },
   onMove(id, z) {
     const element = state.system.elements.find((optic) => optic.id === id);
@@ -164,11 +182,19 @@ function redraw() {
   state.result = result;
   renderResults(result);
   renderAberrations();
-  const movableIds = new Set(state.tab === 'fit' ? state.variables.filter(({ id }) => id !== 'source').map(({ id }) => id) : []);
-  const viewSystem = state.mode === 'ray' ? { ...state.system, source: { ...state.system.source, elliptical: false } } : state.system;
-  bench.update({ system: viewSystem, result, mode: state.mode, selectedId: state.selectedId, movableIds });
+  updateBenchPlot();
   collectionView.update({ system: state.system, result });
-  renderBenchLegend(movableIds.size > 0);
+}
+
+function updateBenchPlot() {
+  const movable = state.tab === 'fit' ? state.variables.filter(({ id }) => id !== 'source') : [];
+  const movableIds = new Set(movable.map(({ id }) => id));
+  const travelRanges = state.mode === 'ray' ? movable.map(({ id, field, min, max }) => ({ id,
+    min: fitBound(field, min), max: fitBound(field, max),
+  })).filter(({ min, max }) => Number.isFinite(min) && Number.isFinite(max) && min < max) : [];
+  const viewSystem = state.mode === 'ray' ? { ...state.system, source: { ...state.system.source, elliptical: false } } : state.system;
+  bench.update({ system: viewSystem, result: state.result, mode: state.mode, selectedId: state.selectedId, movableIds, travelRanges });
+  renderBenchLegend(movableIds.size > 0, travelRanges.length > 0);
 }
 
 function canFlip(element) {
@@ -248,11 +274,11 @@ function setView(view) {
   $('collection-3d').hidden = !show3D;
   $('chart-hint').innerHTML = show3D
     ? `${icon('move', 13)} Drag to orbit · Shift-drag to pan · Scroll to zoom`
-    : `${icon('move', 13)} Drag optics or pan · Scroll to zoom`;
+    : `${icon('move', 13)} ${ray ? 'Drag optics or detector' : 'Drag optics'} · Scroll to zoom`;
   if (show3D) collectionView.draw();
 }
 
-function renderBenchLegend(hasMovableOptics) {
+function renderBenchLegend(hasMovableOptics, hasTravelRanges) {
   const gaussian = state.mode === 'gaussian';
   const dual = gaussian && state.system.source.elliptical;
   const first = gaussian ? (dual ? 'X envelope' : 'Beam envelope') : (dual ? 'X rays' : 'Traced rays');
@@ -267,12 +293,26 @@ function renderBenchLegend(hasMovableOptics) {
   if (!gaussian && state.system.elements.some(({ type }) => mirrorModel(type, state.mode) === 'reflecting')) legend.push(['reflecting', 'Reflecting mirror']);
   if (state.system.display.regions && state.result?.regions?.some(({ id }) =>
     (state.system.elements.find((element) => element.id === id)?.opacity ?? state.system.mediumOpacity) > 0)) legend.push(['medium', 'Index region']);
-  if (hasMovableOptics) legend.push(['movable', 'Movable in fit']);
+  if (hasMovableOptics) legend.push(['movable', gaussian ? 'Movable in fit' : 'Movable optic']);
+  if (hasTravelRanges) legend.push(['travel', 'Travel range']);
   $('legend').innerHTML = legend.map(([style, label]) => `<span class="legend-item"><i class="legend-line ${style}"></i>${label}</span>`).join('');
 }
 
 function setMode(mode) {
-  if (state.mode === mode) return;
+  const isCavity = mode === 'cavity';
+  const wasCavity = !$('cavity-design').hidden;
+  $('cavity-design').hidden = !isCavity;
+  $('single-pass').hidden = isCavity;
+  $('mode-cavity').setAttribute('aria-pressed', isCavity);
+  if (isCavity) {
+    clearFit();
+    $('mode-gaussian').setAttribute('aria-pressed', false);
+    $('mode-ray').setAttribute('aria-pressed', false);
+    $('footer-model').textContent = 'Two-axis paraxial resonator';
+    cavity.render();
+    return;
+  }
+  if (state.mode === mode && !wasCavity) return;
   state.mode = mode;
   state.variables = [];
   if (mode === 'gaussian' && state.tab === 'detector') state.tab = 'source';
@@ -311,8 +351,9 @@ function selectOptic(id) {
 }
 
 function clearFit() {
-  state.fitWorker?.terminate();
-  state.fitWorker = null;
+  const run = state.fitRun;
+  state.fitRun = null;
+  run?.cancel();
   state.fitMessage = null;
 }
 
@@ -678,9 +719,10 @@ function renderFit() {
       <div><button class="button" data-action="add-variable"${state.variables.length >= options.length ? ' disabled' : ''}>${icon('plus', 14)} ${gaussian ? 'Add adjustment' : 'Add movable optic'}</button></div>
     </fieldset>
     <div class="fit-actions">
-      <button class="button primary" data-action="run-fit"${state.fitWorker ? ' disabled' : ''}>${icon('target', 14)} ${gaussian
-        ? (state.fitWorker ? 'Fitting…' : 'Run fit') : (state.fitWorker ? 'Optimizing…' : 'Run optimization')}</button>
+      <button class="button primary" data-action="run-fit"${state.fitRun ? ' disabled' : ''}>${icon('target', 14)} ${gaussian
+        ? (state.fitRun ? 'Fitting…' : 'Run fit') : (state.fitRun ? 'Optimizing…' : 'Run optimization')}</button>
     </div>
+    ${state.fitRun?.onPage ? '<p class="fit-status" role="status">The background worker was unavailable. Running the calculation on this page.</p>' : ''}
     ${fitMessage ? `<div class="fit-status${fitMessage.error ? ' fit-error' : ''}" role="${fitMessage.error ? 'alert' : 'status'}">
       <strong>${safe(fitMessage.text)}</strong>${fitMessage.details?.length ? `<ul>${fitMessage.details.map((line) => `<li>${safe(line)}</li>`).join('')}</ul>` : ''}
     </div>` : ''}
@@ -852,13 +894,17 @@ function convertFitUnit(key, value) {
   return ['waistX', 'waistY'].includes(key) ? value * 1e-3 : value;
 }
 
+function fitBound(field, value) {
+  return value === '' ? NaN : convertFitUnit(field, Number(value));
+}
+
 function dismissFitResult() {
-  const wasFitting = state.fitWorker !== null;
+  const wasFitting = state.fitRun !== null;
   clearFit();
   if (wasFitting) {
     const run = $('inspector-content').querySelector('[data-action="run-fit"]');
     run.disabled = false;
-    run.innerHTML = `${icon('target', 14)} Run fit`;
+    run.innerHTML = `${icon('target', 14)} ${state.mode === 'ray' ? 'Run optimization' : 'Run fit'}`;
   }
   $('inspector-content').querySelector('.fit-status')?.remove();
 }
@@ -887,8 +933,8 @@ function runFit() {
   }
   const variables = state.variables.map(({ id, field, min, max }) => ({
     id, field,
-    min: min === '' ? NaN : convertFitUnit(field, Number(min)),
-    max: max === '' ? NaN : convertFitUnit(field, Number(max)),
+    min: fitBound(field, min),
+    max: fitBound(field, max),
   }));
   if (!variables.length || variables.some(({ id, field, min, max }) => !numericField(field, min)
     || !numericField(field, max) || min >= max || (id === 'source' && field === 'z' && max >= collectionDetector(state.system).z))) {
@@ -899,23 +945,27 @@ function runFit() {
   }
   clearFit();
   let worker;
-  try {
-    worker = new Worker(new URL('./fit-worker.mjs', import.meta.url), { type: 'module' });
-  } catch {
-    return fitFailure('The fit could not start.');
-  }
-  state.fitWorker = worker;
+  let fallbackTimer;
+  const run = {
+    onPage: false,
+    cancel() {
+      worker?.terminate();
+      clearTimeout(fallbackTimer);
+    },
+  };
+  state.fitRun = run;
   const finish = (fit, error) => {
-    if (state.fitWorker !== worker) return;
+    if (state.fitRun !== run) return;
     clearFit();
     if (!gaussian) {
       if (error || !fit?.achieved) {
-        state.fitMessage = { text: error ? 'Collection optimization failed.' : 'No valid collection layout was found within these bounds.', error: true };
+        state.fitMessage = { text: error ? 'Collection optimization failed.' : 'No feasible layout found within these travel bounds.',
+          details: [typeof error === 'string' ? error : fit?.reason].filter(Boolean), error: true };
       } else {
         const details = [`Starting efficiency ${Number.isFinite(fit.baseline) ? fmt(fit.baseline * 100, 5) + '%' : 'unavailable'}`,
           `Best sampled efficiency ${fmt(fit.output.collectionEfficiency * 100, 5)}%`];
-        state.fitMessage = { text: fit.improved ? 'Optimized positions applied to the bench.' : 'No improvement found within these bounds.', details };
-        if (fit.improved) {
+        state.fitMessage = { text: fit.changed ? 'Best positions within bounds applied to the bench.' : 'Optimization complete. The current positions are best among those sampled.', details };
+        if (fit.changed) {
           for (const { id } of variables) {
             state.system.elements.find((element) => element.id === id).z = fit.model.elements.find((element) => element.id === id).z;
           }
@@ -926,7 +976,7 @@ function runFit() {
       if (state.tab === 'fit') renderInspector();
       return;
     }
-    if (error) state.fitMessage = { text: 'Fitting failed for this prescription.', error: true };
+    if (error) state.fitMessage = { text: 'Fitting failed for this prescription.', details: [error], error: true };
     else {
       const details = [];
       if (Number.isFinite(fit.score)) {
@@ -965,19 +1015,51 @@ function runFit() {
     }
     if (state.tab === 'fit' || fit?.achieved) renderInspector();
   };
-  worker.onmessage = ({ data }) => finish(data.fit, data.error);
-  worker.onerror = () => finish(null, true);
-  worker.onmessageerror = () => finish(null, true);
-  worker.postMessage({ system: state.system, options: { mode: state.mode, targets, variables, minimumAreaOverlap } });
-  renderInspector();
+  const options = gaussian ? { mode: state.mode, targets, variables, minimumAreaOverlap } : { mode: state.mode, variables };
+  const request = { system: state.system, options };
+  const runOnPage = (reason) => {
+    if (state.fitRun !== run || run.onPage) return;
+    run.onPage = true;
+    worker?.terminate();
+    worker = null;
+    console.warn('Fit worker unavailable. Running the calculation on this page.', reason);
+    if (state.tab === 'fit') renderInspector();
+    fallbackTimer = setTimeout(() => {
+      if (state.fitRun !== run) return;
+      let fit;
+      try {
+        fit = fitSystem(request.system, request.options);
+      } catch (error) {
+        finish(null, error?.message || 'The calculation failed.');
+        return;
+      }
+      finish(fit);
+    }, 0);
+  };
+  try {
+    worker = new Worker(new URL('./fit-worker.mjs', import.meta.url), { type: 'module' });
+    worker.onmessage = ({ data }) => {
+      if (!run.onPage) finish(data.fit, data.error);
+    };
+    worker.onerror = (event) => {
+      event.preventDefault();
+      runOnPage(event.message || 'The background worker could not load.');
+    };
+    worker.onmessageerror = () => runOnPage('The background worker response could not be read.');
+    worker.postMessage(request);
+  } catch (error) {
+    runOnPage(error);
+  }
+  if (!run.onPage) renderInspector();
 }
 
 function exportProject() {
-  const project = { format: 'optics-workbench', version: 1, system: state.system };
+  const isCavity = !$('cavity-design').hidden;
+  const project = isCavity ? {format:'optics-cavity', version:1, cavity:cavity.model()} : { format: 'optics-workbench', version: 1, system: state.system };
   const url = URL.createObjectURL(new Blob([JSON.stringify(project, null, 2) + '\n'], { type: 'application/json' }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = 'optics-project.json';
+  link.download = isCavity ? 'optics-cavity.json' : 'optics-project.json';
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   showToast('Project exported.');
@@ -989,7 +1071,16 @@ $('project-file').addEventListener('change', async (event) => {
   if (!file) return;
   try {
     if (file.size > 2_000_000) throw new Error('Choose a project under 2 MB.');
-    state.system = readProject(JSON.parse(await file.text()));
+    const project = JSON.parse(await file.text());
+    if (project?.format === 'optics-cavity' && project.version === 1) {
+      cavity.load(project.cavity);
+      setMode('cavity');
+      showToast('Cavity opened.');
+      return;
+    }
+    const system = readProject(project);
+    if (!$('cavity-design').hidden) setMode('gaussian');
+    state.system = system;
     if (state.system.source.elliptical) state.system.elements.forEach(ensureSecondAxis);
     state.expandedOptics.clear();
     state.compareLensId = null;
@@ -1075,6 +1166,7 @@ document.addEventListener('input', ({ target }) => {
   } else if (bound) {
     state.variables[Number(index)][bound] = target.validity.badInput ? '' : target.value;
     dismissFitResult();
+    if (state.mode === 'ray') updateBenchPlot();
   }
 });
 
@@ -1123,7 +1215,7 @@ $('aberration-content').addEventListener('click', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.key !== 'Delete' || event.repeat || event.defaultPrevented || !state.selectedId || catalogDialog.open) return;
+  if (!$('cavity-design').hidden || event.key !== 'Delete' || event.repeat || event.defaultPrevented || !state.selectedId || catalogDialog.open) return;
   if (event.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
   event.preventDefault();
   removeOptic(state.selectedId);
@@ -1136,6 +1228,7 @@ $('catalog-items').addEventListener('click', (event) => {
 
 for (const tab of inspectorTabs) $('tab-' + tab).onclick = () => setTab(tab);
 $('mode-gaussian').onclick = () => setMode('gaussian');
+$('mode-cavity').onclick = () => setMode('cavity');
 $('mode-ray').onclick = () => setMode('ray');
 $('open-project').onclick = () => $('project-file').click();
 $('save-project').onclick = exportProject;

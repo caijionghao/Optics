@@ -60,6 +60,12 @@ export function surfaceSag(element, surfaceIndex, y) {
   return sag(surfaceParameters(element, surfaceIndex), y);
 }
 
+function axialLength(element) {
+  if (Object.hasOwn(THICK_DEFAULTS, element.type)) return positive(element.thickness, 4);
+  if (element.type === 'gradient') return positive(element.gradientLength, 50);
+  return 0;
+}
+
 function buildBench(model, axis = "X", dual = false, rayMode = false, axisymmetric = false) {
   const source = model.source ?? {};
   const z = number(source.z, 0);
@@ -91,12 +97,11 @@ function buildBench(model, axis = "X", dual = false, rayMode = false, axisymmetr
       break;
     }
     const event = {
-      kind, mirror, id: original.id, start, end: start, nLeft: n, nRight: n, label,
+      kind, mirror, id: original.id, start, end: start + axialLength(element), nLeft: n, nRight: n, label,
       radius: positive(element.diameter, 25.4) / 2,
       radiusY: positive(other.diameter, 25.4) / 2,
     };
     if (Object.hasOwn(THICK_DEFAULTS, kind)) {
-      event.end += positive(element.thickness, 4);
       const glass = materialIndex(element, positive(source.wavelengthNm, 1064));
       if (glass === null) {
         warnings.add(`${label} is outside its material's wavelength range and was skipped.`);
@@ -135,7 +140,6 @@ function buildBench(model, axis = "X", dual = false, rayMode = false, axisymmetr
     } else if (kind === "boundary") {
       event.nRight = positive(element.n, positive(element.nEnd, n));
     } else if (kind === "gradient") {
-      event.end += positive(element.gradientLength, 50);
       try {
         event.profile = axialProfile({ ...element, nEnd: positive(element.nEnd, positive(element.n, n)) }, start, event.end, n);
         event.nRight = event.profile.at(-1);
@@ -986,8 +990,7 @@ function measureCollection(bench, resolution, details) {
     negative: integrateAzimuth(bench, Math.PI, base, entrances).representatives };
 }
 
-function collectionTrace(model, details = true, resolution = null) {
-  const bench = collectionBench(model);
+function collectionTrace(model, details = true, resolution = null, bench = collectionBench(model)) {
   if (!bench.detector) return { output: { collectionEfficiency: null }, warnings: [...bench.warnings], rays: [], rays3D: [] };
   const count = Math.round(clamp(positive(bench.source.rayCount, 31), 3, 201));
   const measured = measureCollection(bench, resolution ?? Math.min(41, count), details);
@@ -1047,59 +1050,199 @@ function updateModel(model, variables, normalized) {
   return { ...model, source, elements };
 }
 
+function openTravel(intervals, length, obstacles) {
+  for (const { start, end } of obstacles) {
+    const lower = start - length;
+    const upper = end;
+    if (upper <= lower) continue;
+    intervals = intervals.flatMap(([min, max]) => {
+      if (max <= lower || min >= upper) return [[min, max]];
+      const remaining = [];
+      if (min <= lower) remaining.push([min, lower]);
+      if (max >= upper) remaining.push([upper, max]);
+      return remaining;
+    });
+  }
+  return intervals;
+}
+
+function nearestPosition(intervals, target) {
+  let nearest;
+  for (const [min, max] of intervals) {
+    const position = clamp(target, min, max);
+    if (nearest === undefined || Math.abs(position - target) < Math.abs(nearest - target)) nearest = position;
+  }
+  return nearest;
+}
+
+function sampleTravel(intervals, fraction) {
+  const width = intervals.reduce((total, [min, max]) => total + max - min, 0);
+  if (!width) return intervals[Math.min(intervals.length - 1, Math.floor(fraction * intervals.length))][0];
+  let distance = fraction * width;
+  for (const [min, max] of intervals) {
+    if (distance <= max - min) return min + distance;
+    distance -= max - min;
+  }
+  return intervals.at(-1)[1];
+}
+
 export function optimizeCollection(model, { variables = [] } = {}) {
   const adjustable = fitVariables(model, variables).filter(({ id, field }) => id !== 'source' && field === 'z');
   if (!adjustable.length) throw new Error('Choose at least one movable optic with valid travel bounds.');
-  const baseline = collectionTrace(model, false).output.collectionEfficiency;
+  const baselineBench = collectionBench(model);
+  const baseline = collectionTrace(model, false, null, baselineBench).output.collectionEfficiency;
+  const detector = collectionDetector(model);
+  const movableIds = new Set(adjustable.map(({ id }) => id));
+  const fixed = baselineBench.events.filter((event) => event.kind !== 'detector' && !movableIds.has(event.id));
+  const requiredIds = new Set([...movableIds, ...fixed.map(({ id }) => id).filter(Boolean)]);
+  const obstacles = [...fixed, { start: detector.z, end: detector.z }];
+  const travel = adjustable.map(({ id, min, max }) => {
+    const element = model.elements.find((optic) => optic.id === id);
+    const length = axialLength(element);
+    const beforeSource = element.type === 'reflectingMirror' ? baselineBench.z - 2 * EPS : Infinity;
+    const limit = Math.min(max, baselineBench.right - length, beforeSource);
+    const intervals = limit >= min ? openTravel([[min, limit]], length, obstacles) : [];
+    return { element, length, intervals, width: max - min };
+  });
+  const blocked = travel.find(({ intervals }) => !intervals.length);
+  if (blocked) {
+    return { achieved: false, baseline, iterations: 0,
+      reason: `${blocked.element.name || blocked.element.type} has no clearance inside its entered travel range.` };
+  }
+
+  const original = travel.map(({ element }) => element.z);
+  const order = travel.map((_, index) => index).sort((a, b) => {
+    const width = (index) => travel[index].intervals.reduce((sum, [min, max]) => sum + max - min, 0);
+    return width(a) - width(b);
+  });
   const coarse = Math.abs(number(model.source?.y, 0)) > EPS ? 17 : null;
-  const seeds = [];
+  const sampled = new Map();
+  const verified = coarse ? new Map() : sampled;
   let iterations = 0;
-  function evaluate(values) {
+  let rejection;
+  const roundoff = 8 * Number.EPSILON;
+
+  function evaluate(positions, resolution, cache) {
+    const key = positions.join(',');
+    if (cache.has(key)) return cache.get(key);
     iterations++;
-    const candidateModel = updateModel(model, adjustable, values);
-    const result = collectionTrace(candidateModel, false, coarse);
-    const efficiency = result.warnings.some((warning) => warning.includes('was skipped'))
-      ? null : result.output.collectionEfficiency;
-    const candidate = { model: candidateModel, values, efficiency: efficiency ?? -Infinity };
-    seeds.push(candidate);
+    const positionsById = new Map(adjustable.map(({ id }, index) => [id, positions[index]]));
+    const candidateModel = { ...model, elements: model.elements.map((element) =>
+      positionsById.has(element.id) ? { ...element, z: positionsById.get(element.id) } : element) };
+    const bench = collectionBench(candidateModel);
+    const active = new Set(bench.events.map(({ id }) => id));
+    let output;
+    if (bench.detector && [...requiredIds].every((id) => active.has(id))) {
+      output = collectionTrace(candidateModel, false, resolution, bench).output;
+    } else {
+      rejection ??= [...bench.warnings].find((message) => message.includes('detector') || message.includes('overlaps')) ??
+        [...bench.warnings].at(-1);
+    }
+    const candidate = { model: candidateModel, positions, efficiency: output?.collectionEfficiency ?? -Infinity, output };
+    cache.set(key, candidate);
     return candidate;
   }
-  const initial = adjustable.map(({ id, min, max }) => clamp(
-    (model.elements.find((element) => element.id === id).z - min) / (max - min), 0, 1));
-  let best = evaluate(initial);
-  let random = 47129;
-  function sample() {
-    random = (Math.imul(random, 1664525) + 1013904223) >>> 0;
-    return random / 2 ** 32;
+
+  function score(positions) { return evaluate(positions, coarse, sampled); }
+  function better(candidate, current) {
+    return candidate && candidate.efficiency > (current?.efficiency ?? -Infinity) + roundoff;
   }
-  for (let i = 0; i < Math.min(68, 24 + 6 * adjustable.length); i++) {
-    const next = evaluate(initial.map(sample));
-    if (next.efficiency > best.efficiency) best = next;
-  }
-  let step = .25;
-  while (iterations < 240 && step >= .002) {
-    const previous = best;
-    for (let axis = 0; axis < adjustable.length && iterations < 240; axis++) {
-      for (const sign of [-1, 1]) {
-        const values = [...best.values];
-        values[axis] = clamp(values[axis] + sign * step, 0, 1);
-        if (values[axis] === best.values[axis]) continue;
-        const next = evaluate(values);
-        if (next.efficiency > best.efficiency) best = next;
-      }
+  function layout(indices, choose) {
+    const positions = [];
+    const occupied = [];
+    for (const index of indices) {
+      const { intervals, length } = travel[index];
+      const available = openTravel(intervals, length, occupied);
+      if (!available.length) return null;
+      const position = choose(available, index);
+      positions[index] = position;
+      occupied.push({ start: position, end: position + length });
     }
-    if (previous === best) step /= 2;
+    return positions;
   }
-  let result = null;
-  for (const candidate of seeds.sort((a, b) => b.efficiency - a.efficiency).slice(0, 8)) {
-    if (!Number.isFinite(candidate.efficiency)) continue;
-    const { output, warnings } = collectionTrace(candidate.model, false);
-    if (warnings.some((warning) => warning.includes('was skipped'))) continue;
-    if (!result || output.collectionEfficiency > result.output.collectionEfficiency) result = { model: candidate.model, output };
+
+  let best;
+  const originalInRange = adjustable.every(({ min, max }, index) => original[index] >= min && original[index] <= max);
+  if (originalInRange) {
+    const start = score(original);
+    if (Number.isFinite(start.efficiency)) best = start;
   }
-  if (!result) return { achieved: false, baseline, iterations };
-  const improved = result.output.collectionEfficiency > (baseline ?? -Infinity) + 1e-8;
-  return { ...result, achieved: true, improved, baseline, iterations };
+  const consider = (positions) => {
+    if (!positions) return;
+    const candidate = score(positions);
+    if (better(candidate, best)) best = candidate;
+  };
+
+  if (travel.length === 1) {
+    for (const [min, max] of travel[0].intervals) {
+      for (let i = 0; i <= 24; i++) consider([min + (max - min) * i / 24]);
+    }
+  } else {
+    const reverse = [...order].reverse();
+    for (const indices of [order, reverse]) {
+      consider(layout(indices, (available, index) => nearestPosition(available, original[index])));
+      for (const fraction of [0, .5, 1]) consider(layout(indices, (available) => sampleTravel(available, fraction)));
+    }
+    let random = 47129;
+    const sample = () => {
+      random = (Math.imul(random, 1664525) + 1013904223) >>> 0;
+      return random / 2 ** 32;
+    };
+    for (let i = 0; i < Math.min(90, 34 + 8 * travel.length); i++) {
+      const indices = i % 3 === 0 ? order : i % 3 === 1 ? reverse : order.map((index) => ({ index, key: sample() }))
+        .sort((a, b) => a.key - b.key).map(({ index }) => index);
+      consider(layout(indices, (available) => sampleTravel(available, sample())));
+    }
+  }
+  if (!best) return { achieved: false, baseline, iterations, reason: rejection };
+
+  function refine(start, evaluateAt, budget) {
+    let candidate = start;
+    const end = iterations + budget;
+    let step = .2;
+    while (iterations < end && step >= .00005) {
+      const previous = candidate;
+      for (let axis = 0; axis < travel.length && iterations < end; axis++) {
+        const { length, intervals, width } = travel[axis];
+        const positions = candidate.positions;
+        const occupied = travel.flatMap((other, index) =>
+          index === axis ? [] : [{ start: positions[index], end: positions[index] + other.length }]);
+        const available = openTravel(intervals, length, occupied);
+        const currentInterval = available.find(([min, max]) => positions[axis] >= min && positions[axis] <= max);
+        const span = currentInterval ? currentInterval[1] - currentInterval[0] : width;
+        for (const sign of [-1, 1]) {
+          const position = nearestPosition(available, positions[axis] + sign * step * span);
+          if (position === undefined || position === positions[axis]) continue;
+          const trial = [...positions];
+          trial[axis] = position;
+          const next = evaluateAt(trial);
+          if (better(next, candidate)) candidate = next;
+        }
+      }
+      if (previous === candidate) step /= 2;
+    }
+    return candidate;
+  }
+
+  best = refine(best, score, 144);
+  let result = best;
+  if (coarse) {
+    const verify = (positions) => evaluate(positions, null, verified);
+    result = null;
+    const finalists = [...sampled.values()].filter(({ efficiency }) => Number.isFinite(efficiency))
+      .sort((a, b) => b.efficiency - a.efficiency).slice(0, 8);
+    if (originalInRange) finalists.unshift({ positions: original });
+    for (const finalist of finalists) {
+      const candidate = verify(finalist.positions);
+      if (better(candidate, result)) result = candidate;
+    }
+    if (!result) return { achieved: false, baseline, iterations, reason: rejection };
+    result = refine(result, verify, 56);
+  }
+
+  const changed = result.positions.some((position, index) => position !== original[index]);
+  const improved = result.efficiency > (baseline ?? -Infinity) + roundoff;
+  return { model: result.model, output: result.output, achieved: true, changed, improved, baseline, iterations };
 }
 
 function waistAreaOverlap(output, targets, radii) {
