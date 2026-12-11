@@ -11,6 +11,10 @@ export const materials = {
 export const axisFields = ['diameter', 'r1', 'r2', 'k1', 'k2', 'a4', 'a6', 'a4Rear', 'a6Rear', 'focalLength'];
 export const refractiveTypes = ['lens', 'planoConvex', 'biConvex', 'asphere', 'window'];
 
+export function isBehindSource(z, sourceZ) {
+  return sourceZ - z > 1e-8;
+}
+
 export function mirrorModel(type, mode) {
   if (type === 'steeringMirror') return 'steering';
   if (type === 'reflectingMirror') return 'reflecting';

@@ -1,4 +1,4 @@
-import { axisFields, materials } from './prescription.mjs';
+import { axisFields, isBehindSource, materials } from './prescription.mjs';
 import { compileIndexExpression, DEFAULT_REGION_OPACITY, isMediumChange, validRegionColor } from './medium.mjs';
 
 export const lightSpeed = 299792.458; // wavelength [nm] × frequency [THz]
@@ -53,8 +53,8 @@ export const catalog = {
     defaults: { diameter: 25.4, r1: -120, incidenceDeg: 0 },
   },
   reflectingMirror: {
-    name: 'Reflecting mirror', description: 'Physical curved surface for ray collection', icon: 'mirror', rayOnly: true,
-    defaults: { diameter: 25.4, r1: -120, incidenceDeg: 0 },
+    name: 'Reflecting mirror', description: 'Front-facing collector behind the source', icon: 'mirror', rayOnly: true,
+    defaults: { diameter: 25.4, r1: 120 },
   },
   boundary: {
     name: 'Index boundary', description: 'Planar transition to a new medium', icon: 'boundary',
@@ -65,6 +65,10 @@ export const catalog = {
     defaults: { nEnd: 1.04, gradientLength: 45 },
   },
 };
+
+export function rearReflectorPosition(elements, sourceZ) {
+  return Math.min(sourceZ, ...elements.map(({ z }) => z)) - catalog.reflectingMirror.defaults.r1 / 2;
+}
 
 export function defaultProject() {
   return {
@@ -154,6 +158,10 @@ export function readProject(value) {
         result[key + 'Y'] = readValue(element, key + 'Y', result[key]);
       }
     }
+    if (element.type === 'reflectingMirror') {
+      result.r1 = Math.abs(result.r1) || catalog.reflectingMirror.defaults.r1;
+      if (result.r1Y != null) result.r1Y = Math.abs(result.r1Y) || result.r1;
+    }
     if (Object.hasOwn(result, 'n') && Object.hasOwn(materials, element.material)) result.material = element.material;
     if (['shape', 'front', 'rear'].includes(element.radiusHold)) result.radiusHold = element.radiusHold;
     if (element.type === 'boundary' && element.n != null) result.nEnd = readValue(element, 'n', result.nEnd);
@@ -166,6 +174,11 @@ export function readProject(value) {
     }
     return result;
   });
+  for (const element of elements) {
+    if (element.type === 'reflectingMirror' && !isBehindSource(element.z, source.z)) {
+      element.z = rearReflectorPosition(elements, source.z);
+    }
+  }
   const display = Object.fromEntries(Object.entries(defaultDisplay).map(([key, fallback]) => [key,
     typeof raw.display?.[key] === 'boolean' ? raw.display[key] : fallback]));
   return { source, elements, endZ, display, mediumN: readValue(raw, 'mediumN', 1),

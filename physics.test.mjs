@@ -178,8 +178,8 @@ test("a steering mirror matches the forward lens equivalent in Gaussian mode and
   assert.equal(rays.rays.at(-1).points.at(-1).z, 500);
 });
 
-test("ray mode reflects from the physical mirror and follows its tilt", () => {
-  const mirror = { id: "mirror", type: "reflectingMirror", z: 180, r1: -120, diameter: 20 };
+test("legacy curved mirrors preserve tilted physical reflection in ray mode", () => {
+  const mirror = { id: "mirror", type: "mirror", z: 180, r1: -120, diameter: 20 };
   const source = { halfAngleDeg: 0.01 };
   const axial = traceRays(model({ elements: [mirror], source }));
   close(axial.output.focusZ, 90, 0.002);
@@ -191,7 +191,48 @@ test("ray mode reflects from the physical mirror and follows its tilt", () => {
   close(tilted.output.focusZ, 180, 0.002);
   close(tilted.output.focusY, -180 * 60 * Math.SQRT1_2 / (180 - 60 * Math.SQRT1_2), 0.002);
   assert.ok(tilted.rays.filter((ray) => ray.collected).every((ray) => ray.points.at(-1).y < -100));
-  assert.deepEqual(simulateGaussian(model({ elements: [mirror] })), simulateGaussian(model()));
+});
+
+test("the rear reflector is concave toward the source and only returns light forward", () => {
+  const mirror = { id: "rear", type: "reflectingMirror", z: -180, r1: 120, diameter: 0.1 };
+  const input = model({ elements: [mirror] });
+  const result = traceRays(input);
+  close(result.output.focusZ, -90, 0.002);
+  assert.equal(result.output.reflected, 3);
+  const reflected = result.rays.filter((ray) => ray.reflected);
+  assert.ok(reflected.every((ray) => ray.launchedBackward && ray.points.at(-1).z > input.source.z));
+  assert.deepEqual(traceRays(model({ elements: [{ ...mirror, incidenceDeg: 45 }] })), result);
+  assert.deepEqual(simulateGaussian(input), simulateGaussian(model()));
+
+  for (const z of [0, 60]) {
+    const invalid = traceRays(model({ elements: [{ ...mirror, z }] }));
+    assert.equal(invalid.output.reflected, 0);
+    assert.match(invalid.warnings[0], /must be behind the source/);
+  }
+  const convex = traceRays(model({ elements: [{ ...mirror, r1: -120 }] }));
+  assert.equal(convex.output.reflected, 0);
+  assert.match(convex.warnings[0], /positive curvature radius/);
+});
+
+test("steep marginal rays from the rear reflector only count when they travel forward", () => {
+  const mirror = { id: "rear", type: "reflectingMirror", z: -50, r1: 30, diameter: 58 };
+  const result = traceRays(model({ elements: [mirror], source: { fullCircle: true, rayCount: 81 } }));
+  const rear = result.rays.filter((ray) => ray.launchedBackward);
+  const reflected = rear.filter((ray) => ray.reflected);
+  assert.ok(reflected.length > 10);
+  assert.ok(rear.some((ray) => !ray.reflected && !ray.collected && ray.points.at(-1).z < mirror.z));
+  assert.ok(reflected.every(({ points }) => points.at(-1).z > points.at(-2).z));
+});
+
+test("fitting cannot move a reflector or source past the other", () => {
+  const mirror = { id: "rear", type: "reflectingMirror", z: -120, r1: 120, diameter: 10 };
+  const input = model({ elements: [mirror] });
+  const targets = traceRays(input).output;
+  const fit = fitSystem(input, { mode: "ray", targets, variables: [{ id: "rear", field: "z", min: 0, max: 60 }] });
+  assert.equal(fit.achieved, false);
+  const gaussian = fitSystem(input, { mode: "gaussian", targets: { waistX: 0.05 },
+    variables: [{ id: "source", field: "z", min: -170, max: -120 }] });
+  assert.equal(gaussian.achieved, false);
 });
 
 test("a full-circle point source collects both direct and reflected illumination through a lens", () => {

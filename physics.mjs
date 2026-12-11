@@ -1,4 +1,4 @@
-import { axisPrescription, materialIndex, mirrorFocalLength, mirrorModel, mirrorProjection } from './prescription.mjs';
+import { axisPrescription, isBehindSource, materialIndex, mirrorFocalLength, mirrorModel, mirrorProjection } from './prescription.mjs';
 import { axialProfile, gradientSamples, indexInGradient } from './medium.mjs';
 
 // Distances are in millimetres. Vacuum wavelength enters the public model in nm.
@@ -79,8 +79,13 @@ function buildBench(model, axis = "X", dual = false, rayMode = false) {
     const other = dual ? axisPrescription(original, "Y") : element;
     const kind = element.type;
     const mirror = mirrorModel(kind, rayMode ? 'ray' : 'gaussian');
-    const label = element.name || kind || "Optic";
+    const rearReflector = kind === 'reflectingMirror';
+    const label = element.name || (rearReflector ? 'Reflecting mirror' : kind) || "Optic";
     const start = element.z;
+    if (rearReflector && !isBehindSource(start, z)) {
+      warnings.add(`${label} must be behind the source and was skipped.`);
+      continue;
+    }
     if (start > right) {
       warnings.add(`${label} is beyond the end of the bench and was skipped.`);
       break;
@@ -104,7 +109,11 @@ function buildBench(model, axis = "X", dual = false, rayMode = false) {
       event.rearY = surfaceParameters(other, 2);
     } else if (mirror === 'reflecting') {
       event.front = surfaceParameters(element, 1);
-      const tilt = number(element.incidenceDeg, 0) * Math.PI / 180;
+      if (rearReflector && !(event.front.c > 0)) {
+        warnings.add(`${label} requires a positive curvature radius and was skipped.`);
+        continue;
+      }
+      const tilt = rearReflector ? 0 : number(element.incidenceDeg, 0) * Math.PI / 180;
       event.cos = Math.cos(tilt);
       event.sin = Math.sin(tilt);
     } else if (mirror === 'steering') {
@@ -440,6 +449,7 @@ function mirrorHit(ray, event) {
   const normalZ = cos + slope * sin;
   const normalY = sin - slope * cos;
   const factor = 2 * (ray.dz * normalZ + ray.dy * normalY) / (1 + slope * slope);
+  if (event.kind === 'reflectingMirror' && (factor >= 0 || ray.dz - factor * normalZ <= EPS)) return null;
   ray.dz -= factor * normalZ;
   ray.dy -= factor * normalY;
   return pupil;
@@ -485,6 +495,10 @@ function traceOne(bench, angle, collectPoints) {
     let apertureHeight = null;
 
     if (event.mirror === 'reflecting') {
+      if (event.kind === 'reflectingMirror' && forward) {
+        index++;
+        continue;
+      }
       apertureHeight = mirrorHit(ray, event);
       if (apertureHeight == null) {
         if (miss()) {
@@ -907,7 +921,8 @@ export function fitSystem(model, {
     const output = evaluation.outputY ? {
       ...evaluation.output, focusZY: evaluation.outputY.focusZ, naY: evaluation.outputY.na,
     } : evaluation.output;
-    const unavailable = warnings.some((warning) => warning.includes("was skipped"));
+    const unavailable = warnings.some((warning) => warning.includes("was skipped")) ||
+      fitModel.elements.some(({ type, z }) => type === 'reflectingMirror' && !isBehindSource(z, number(fitModel.source.z, 0)));
     const residual = goals.map((field) => {
       const value = output[field];
       if (!Number.isFinite(value) || unavailable || (field.startsWith("waist") && !(value > 0 && targets[field] > 0))) return Infinity;

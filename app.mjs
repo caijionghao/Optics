@@ -1,7 +1,7 @@
 import { createBench } from './bench.mjs';
 import { DEFAULT_WAIST_AREA_OVERLAP, FIT_POSITION_TOLERANCE_MM, simulateGaussian, traceRays } from './physics.mjs';
-import { catalog, defaultProject, lightSpeed, numericField, readProject } from './project.mjs';
-import { axisFields, flipLens, focalLength, hasFocalLength, materialIndex, materials, mirrorModel, radiiForFocus, refractiveTypes } from './prescription.mjs';
+import { catalog, defaultProject, lightSpeed, numericField, readProject, rearReflectorPosition } from './project.mjs';
+import { axisFields, flipLens, focalLength, hasFocalLength, isBehindSource, materialIndex, materials, mirrorModel, radiiForFocus, refractiveTypes } from './prescription.mjs';
 import { axialProfile, DEFAULT_INDEX_EXPRESSION, isMediumChange, regionColor, validRegionColor } from './medium.mjs';
 import { icon } from './icons.mjs';
 
@@ -67,7 +67,13 @@ const bench = createBench($('bench'), {
   onMove(id, z) {
     const element = state.system.elements.find((optic) => optic.id === id);
     if (!element || !Number.isFinite(z)) return;
-    element.z = Number(z.toFixed(2));
+    let position = Number(z.toFixed(2));
+    if (element.type === 'reflectingMirror' && !isBehindSource(position, state.system.source.z)) {
+      position = Number((state.system.source.z - 0.01).toFixed(2));
+      if (!isBehindSource(position, state.system.source.z)) return;
+    }
+    if (position === element.z) return;
+    element.z = position;
     clearFit();
     redraw();
     renderOpticList();
@@ -426,6 +432,7 @@ function renderSource() {
 }
 
 function focalSummary(element) {
+  if (element.type === 'reflectingMirror') return 'Front-facing collector';
   if (mirrorModel(element.type, state.mode) === 'reflecting') return `Reflecting surface · tilt ${fmt(element.incidenceDeg)}°`;
   if (!hasFocalLength(element)) return '';
   const label = (axis) => {
@@ -455,6 +462,7 @@ function renderElement() {
   const mirror = mirrorModel(element.type, state.mode);
   if (mirror) {
     const reflecting = mirror === 'reflecting';
+    const rearReflector = element.type === 'reflectingMirror';
     const focus = (axis) => {
       const length = focalLength(state.system, element, axis);
       return inputField('efl' + axis, fieldValue(length), 'element', {
@@ -462,13 +470,13 @@ function renderElement() {
         extra: `${length === Infinity ? 'placeholder="∞"' : ''}${axis === 'Y' && !dual ? ' readonly' : ''}`,
       });
     };
-    return inspectorHeading(type.icon, type.name, reflecting ? 'Physical reflecting surface' : 'Forward thin-lens equivalent') + `<div class="fields"><div class="field-grid">${position}
-      ${inputField('incidenceDeg', element.incidenceDeg, 'element', { label: reflecting ? 'Surface tilt' : 'Angle of incidence', extra: 'min="-89.9" max="89.9"' })}
+    return inspectorHeading(type.icon, type.name, rearReflector ? type.description : reflecting ? 'Physical reflecting surface' : 'Forward thin-lens equivalent') + `<div class="fields"><div class="field-grid">${position}
+      ${rearReflector ? '' : inputField('incidenceDeg', element.incidenceDeg, 'element', { label: reflecting ? 'Surface tilt' : 'Angle of incidence', extra: 'min="-89.9" max="89.9"' })}
       ${inputField('r1', element.r1, 'element', { label: 'Curvature radius', unit: 'mm' })}
       ${inputField('diameter', element.diameter, 'element')}${reflecting ? '' : focus('X') + focus('Y')}
       ${dual && element.r1Y != null ? inputField('r1Y', element.r1Y, 'element', { label: 'Sagittal curvature radius', unit: 'mm' }) : ''}
       ${dual && element.diameterY != null ? inputField('diameterY', element.diameterY, 'element', { label: 'Sagittal clear diameter', unit: 'mm' }) : ''}</div>
-      <p class="help">${reflecting ? 'Tilt is measured from the bench axis to the surface normal. For a concave reflector, use a positive radius when illuminated from the right and a negative radius when illuminated from the left.' : 'The bench follows the unfolded path. A negative radius gives a concave mirror. X is tangential and Y is sagittal. Enable both axes in Source to see the astigmatism.'}</p>${remove}</div>`;
+      <p class="help">${rearReflector ? 'Keep the mirror behind the source and use a positive curvature radius. The concave face returns rear-emitted rays toward +z.' : reflecting ? 'Tilt is measured from the bench axis to the surface normal. For a concave reflector, use a positive radius when illuminated from the right and a negative radius when illuminated from the left.' : 'The bench follows the unfolded path. A negative radius gives a concave mirror. X is tangential and Y is sagittal. Enable both axes in Source to see the astigmatism.'}</p>${remove}</div>`;
   }
 
   const focalFields = hasFocalLength(element) ? axes.map((axis) => inputField('efl' + axis, fieldValue(focalLength(state.system, element, axis)), 'element', {
@@ -600,6 +608,11 @@ function defaultBounds({ id, field }) {
   if (field === 'waistX' || field === 'waistY') return { min: value * 250, max: value * 4000 };
   if (field === 'halfAngleDeg') return { min: Math.max(0.001, value - 5), max: Math.min(89, value + 5) };
   if (field === 'y') return { min: value - 5, max: value + 5 };
+  if (owner.type === 'reflectingMirror') {
+    const sourceZ = state.system.source.z;
+    const gap = Math.min(0.01, (sourceZ - value) / 2);
+    return { min: Math.round(value - 60), max: Math.min(Math.round(value + 60), sourceZ - gap) };
+  }
   return { min: Math.round(value - 60), max: Math.round(value + 60) };
 }
 
@@ -694,7 +707,8 @@ function addOptic(type) {
   const { elements, source, endZ } = state.system;
   const last = elements.filter(({ type }) => availableInMode(type))
     .reduce((edge, optic) => Math.max(edge, optic.z + (optic.thickness ?? optic.gradientLength ?? 0)), source.z);
-  const z = last + Math.max(5, Math.min(45, (endZ - source.z) / 8));
+  const z = type === 'reflectingMirror' ? rearReflectorPosition(elements, source.z)
+    : last + Math.max(5, Math.min(45, (endZ - source.z) / 8));
   if (z + (entry.defaults.thickness ?? entry.defaults.gradientLength ?? 0) >= endZ) {
     state.system.endZ = z + (entry.defaults.thickness ?? entry.defaults.gradientLength ?? 0) + 60;
   }
@@ -746,6 +760,18 @@ function editPrescription(field, group) {
     (group === 'source' && key === 'z' && value >= state.system.endZ)) {
     invalid(field, 'The launch position must be before the plot end.');
     return;
+  }
+  if (key === 'z' && group === 'source' && state.system.elements.some(({ type, z }) =>
+    type === 'reflectingMirror' && !isBehindSource(z, value))) {
+    return invalid(field, 'The launch position must stay in front of every reflecting mirror.');
+  }
+  if (group === 'element' && owner.type === 'reflectingMirror') {
+    if (key === 'z' && !isBehindSource(value, state.system.source.z)) {
+      return invalid(field, 'The reflecting mirror must stay behind the source.');
+    }
+    if ((key === 'r1' || key === 'r1Y') && value <= 0) {
+      return invalid(field, 'Use a positive curvature radius for a front-facing reflector.');
+    }
   }
   if (key.startsWith('efl')) {
     const axis = key.at(-1);

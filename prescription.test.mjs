@@ -58,3 +58,22 @@ test('elliptical optics drive separate Gaussian and ray focal behavior', () => {
   assert.equal(reopened.elements.at(-1).r1Y, 130);
   near(simulateGaussian(reopened).output.positionY, dual.output.positionY);
 });
+
+test('opening an earlier prescription makes reflecting mirrors front-facing and moves misplaced ones behind the source', () => {
+  const system = defaultProject();
+  system.source.z = 20;
+  system.elements = [
+    { id: 'existing', type: 'reflectingMirror', z: -40, r1: 125 },
+    { id: 'misplaced', type: 'reflectingMirror', z: 35, r1: -90, r1Y: 0, incidenceDeg: 45 },
+    { id: 'steering', type: 'steeringMirror', z: 60, r1: -90, incidenceDeg: 45 },
+  ];
+  const reopened = readProject({ format: 'optics-workbench', version: 1, system });
+  const [existing, migrated, steering] = reopened.elements;
+  assert.equal(existing.z, -40);
+  assert.equal(existing.r1, 125);
+  assert.ok(migrated.z < existing.z);
+  assert.equal(migrated.r1, 90);
+  assert.equal(migrated.r1Y, 90);
+  assert.equal(migrated.incidenceDeg, undefined);
+  assert.equal(steering.incidenceDeg, 45);
+});

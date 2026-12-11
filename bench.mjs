@@ -252,7 +252,7 @@ function opticShape(element, cx, cy, halfHeight, selected, pxPerMm, physicalScal
     case 'steeringMirror':
     case 'reflectingMirror': {
       if (mirrorModel(element.type, physicalScale ? 'ray' : 'gaussian') === 'reflecting') {
-        const angle = (element.incidenceDeg ?? 0) * Math.PI / 180;
+        const angle = element.type === 'reflectingMirror' ? 0 : (element.incidenceDeg ?? 0) * Math.PI / 180;
         const sine = Math.sin(angle);
         const cosine = Math.cos(angle);
         const points = Array.from({ length: 25 }, (_, i) => {
@@ -375,7 +375,8 @@ function opticsMarkup(system, selectedId, view, scales, mode, movableIds) {
     const yDiameter = yOptic?.diameter ?? diameter;
     const yExtent = physicalScale ? cy - y(yDiameter / 2) : clamp(Math.sqrt(yDiameter) * 9.5, 24, height * .32);
     const yShape = yOptic ? `<g class="bench-y-optic">${opticShape(yOptic, cx, cy, yExtent, false, pxPerMm, physicalScale)}</g>` : '';
-    const mirrorWidth = mirror === 'reflecting' ? diameter * pxPerMm * Math.abs(Math.sin((element.incidenceDeg ?? 0) * Math.PI / 180)) : 0;
+    const mirrorWidth = mirror === 'reflecting' && element.type !== 'reflectingMirror'
+      ? diameter * pxPerMm * Math.abs(Math.sin((element.incidenceDeg ?? 0) * Math.PI / 180)) : 0;
     const hitWidth = physicalScale ? 30 + mirrorWidth + (element.thickness ?? 0) * pxPerMm : 30;
     const hitLeft = cx - (30 + mirrorWidth) / 2;
     const hitHalfHeight = clamp(Math.max(extent, yOptic ? yExtent : 0) + 4, 12, Math.max(Math.abs(top - cy), Math.abs(bottom - cy)));
@@ -453,7 +454,7 @@ export function createBench(container, { onSelect, onMove, onMoveEnd } = {}) {
       <rect x="${left}" y="${top}" width="${right - left}" height="${bottom - top}" fill="none" stroke="${colors.grid}"/>
       <g clip-path="url(#${clipId})">
         ${regionMarkup(system, result?.regions, scales, clipId)}${grid}${data}${focusMarkup(system, mode, result?.output, scales, result?.outputY)}
-        ${optics}${sourceMarkup(system, mode, scales)}
+        ${sourceMarkup(system, mode, scales)}${optics}
       </g>${labels}`;
     if (focusedOptic !== null && focusedOptic !== undefined) {
       Array.from(svg.querySelectorAll('[data-optic-id]'))
