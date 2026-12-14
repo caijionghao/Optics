@@ -1,4 +1,4 @@
-import { cavityPlate, cavityTypes, isCavityPlate, isCavityMirror } from './cavity.mjs';
+import { cavityPlate, opticName, isCavityPlate, isCavityMirror } from './cavity.mjs';
 
 const fmt = (value) => String(Number(value.toPrecision(5)));
 const axisY = 76;
@@ -66,7 +66,7 @@ export function createCavityBench({ onSelect, onMove, onMoveEnd }) {
           const position = x(optic.z);
           const length = end > optic.z ? Math.max(5, x(end) - position) : 0;
           const tilt = plate ? Math.max(-12, Math.min(12, -(plate.incidence ?? 0) / 4)) : 0;
-          const mirrorSide = model.trip === 'standing' && optic.z === model.length ? -1 : 1;
+          const mirrorSide = optic.role === 'end' ? -1 : 1;
           const shape = plate
             ? `<path class="cavity-bench-plate" d="M${tilt} -25h${Math.max(5, length)}l${-2 * tilt} 50h${-Math.max(5, length)}Z"/><path class="cavity-bench-face" d="M0 -31v62"/>`
             : isCavityMirror(optic)
@@ -78,8 +78,8 @@ export function createCavityBench({ onSelect, onMove, onMoveEnd }) {
               ? `<rect class="cavity-bench-range" x="${x(Math.max(domain[0], Math.min(domain[1], bounds.min)))}" y="100" width="${Math.max(0, x(Math.min(domain[1], bounds.max)) - x(Math.max(domain[0], bounds.min)))}" height="10"/>`
               : '';
           return `${band}<g class="cavity-bench-optic" data-cbench="${index}" tabindex="0" role="button"
-          aria-pressed="${selected === index}" aria-label="${cavityTypes[optic.type]}, ${fmt(optic.z)} mm" transform="translate(${position},${axisY})">
-          <title>${index + 1} · ${cavityTypes[optic.type]} · ${fmt(optic.z)} mm</title>
+          aria-pressed="${selected === index}" aria-label="${opticName(optic)}, ${fmt(optic.z)} mm" transform="translate(${position},${axisY})">
+          <title>${index + 1} · ${opticName(optic)} · ${fmt(optic.z)} mm</title>
           <rect class="cavity-bench-hit" x="-14" y="-56" width="${28 + length}" height="90"/>
           ${shape}<text x="0" y="-38">${index + 1}</text>
         </g>`;

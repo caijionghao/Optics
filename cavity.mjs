@@ -14,6 +14,12 @@ export const cavityTypes = {
 };
 export const isCavityPlate = (e) => ['crystal', 'brewster', 'window'].includes(e.type);
 export const isCavityMirror = (e) => ['mirror', 'cylinderT', 'cylinderS', 'flat'].includes(e?.type);
+export function opticName(e) {
+  if (!isCavityMirror(e)) return cavityTypes[e.type];
+  const role = e.role === 'start' ? 'Start mirror' : e.role === 'end' ? 'End mirror' : 'Cavity mirror';
+  return role + ' · ' + cavityTypes[e.type].replace(' mirror', '');
+}
+
 export const cavityMaterials = {
   custom: 'Custom index',
   bbo: 'BBO (ordinary polarization)',
@@ -90,7 +96,11 @@ export function defaultCavity() {
     length: 200,
     wavelength: 1064,
     seed: 250,
-    elements: [cavityOptic('mirror', 0), cavityOptic('brewster', 90), cavityOptic('mirror', 200)],
+    elements: [
+      { ...cavityOptic('mirror', 0), role: 'start' },
+      cavityOptic('brewster', 90),
+      { ...cavityOptic('mirror', 200), role: 'end' },
+    ],
   };
 }
 export function readCavity(raw) {
@@ -132,8 +142,25 @@ export function readCavity(raw) {
       throw Error(
         'Use a positive crystal length, index ≥ 1, nonzero curvature radius and focal length, and incidence below 90°.',
       );
+    if (raw.trip === 'standing' && e.role != null) {
+      if (!isCavityMirror(e) || !['start', 'end'].includes(e.role))
+        throw Error('Only mirrors can define the start and end of a cavity.');
+      optic.role = e.role;
+    }
     return optic;
   });
+  if (raw.trip === 'standing') {
+    // Infer roles only when opening a legacy prescription or converting a ring.
+    const legacy = !elements.some((e) => e.role);
+    for (const [role, z] of [['start', 0], ['end', raw.length]]) {
+      const mirrors = elements.filter((e) => legacy ? isCavityMirror(e) && e.z === z : e.role === role);
+      if (mirrors.length > 1 || (mirrors.length && mirrors[0].z !== z))
+        throw Error('Use one start mirror at 0 mm and one end mirror at the one-way length.');
+      if (mirrors.length) mirrors[0].role = role;
+    }
+    if (elements.some((e) => isCavityMirror(e) && !e.role && (e.z <= 0 || e.z >= raw.length)))
+      throw Error('Keep cavity mirrors strictly between the start and end mirrors.');
+  }
   return { trip: raw.trip, length: raw.length, wavelength: raw.wavelength, seed: raw.seed, elements };
 }
 const identity = [1, 0, 0, 1];
@@ -188,7 +215,7 @@ function path(model) {
         e.type === 'lens' ? 1 / e.focal : ['mirror', 'cylinderT'].includes(e.type) ? 2 / (e.radius * cos) : 0;
       const s =
         e.type === 'lens' ? 1 / e.focal : ['mirror', 'cylinderS'].includes(e.type) ? (2 * cos) / e.radius : 0;
-      steps.push({ T: [1, 0, -t, 1], S: [1, 0, -s, 1], optic: e.type });
+      steps.push({ T: [1, 0, -t, 1], S: [1, 0, -s, 1], optic: e.type, role: e.role });
     }
   }
   drift(model.length - z);
@@ -196,11 +223,14 @@ function path(model) {
   if (!error && model.trip === 'standing') {
     if (
       !isCavityMirror(elements[0]) ||
+      elements[0].role !== 'start' ||
       elements[0].z !== 0 ||
       !isCavityMirror(elements.at(-1)) ||
+      elements.at(-1).role !== 'end' ||
+      elements.slice(1, -1).some((e) => e.role || (isCavityMirror(e) && (e.z <= 0 || e.z >= model.length))) ||
       elements.at(-1).z !== model.length
     )
-      error = 'Place a mirror at 0 mm and another at the one-way path length to close the standing-wave cavity.';
+      error = 'Place the start mirror at 0 mm, the end mirror at the one-way length and cavity mirrors between them.';
     else {
       // Each end mirror acts once; interior optics and spaces are retraced.
       for (const step of steps.slice(1, -1).reverse()) {
@@ -237,7 +267,7 @@ export function solveCavity(model, sample = true, probeZ = NaN, { benchOnly = fa
     let z = 0;
     for (let i = 0; i < displayCount; i++) {
       const step = steps[i];
-      if (step.optic) result.stations.push({ z, type: step.optic });
+      if (step.optic) result.stations.push({ z, type: step.optic, role: step.role });
       if (step.medium) {
         const region = { start: z, end: z + step.length, n: step.n, type: step.medium, midpointRadii: {} };
         result.regions.push(region);
@@ -306,9 +336,18 @@ export function moveOptics(model, changes) {
   const elements = model.elements.map((e, index) => {
     if (!changes.has(index)) return e;
     const z = changes.get(index);
-    if (model.trip === 'standing' && isCavityMirror(e) && e.z === model.length) length = z;
+    if (model.trip === 'standing' && e.role === 'end') length = z;
     return { ...e, z };
   });
+  if (model.trip === 'standing') {
+    if (!(length > 0)) return null;
+    for (const [i, e] of elements.entries()) {
+      if (e.role === 'start' && e.z !== 0) return null;
+      if (e.role || (!changes.has(i) && length === model.length)) continue;
+      if (e.z < 0 || e.z > length || (isCavityMirror(e) && (e.z === 0 || e.z === length))) return null;
+      if (isCavityPlate(e) && e.z + cavityPlate(e, model.wavelength).length > length) return null;
+    }
+  }
   return { ...model, elements, length };
 }
 
@@ -336,7 +375,7 @@ export function fitCavity(model, variables, target) {
       model,
       new Map(variables.map(({ index, min, max }, i) => [index, min + values[i] * (max - min)])),
     );
-    if (trial.length <= 0) return Infinity;
+    if (!trial || trial.length <= 0) return Infinity;
     const solution = solveCavity(trial, false, NaN, { benchOnly: true });
     if (!solution.axes.T.stable || !solution.axes.S.stable) return Infinity;
     const loss = Math.max(

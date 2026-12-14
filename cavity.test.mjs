@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultCavity, cavityOptic, solveCavity, fitCavity, readCavity, cavityPlate } from './cavity.mjs';
+import { defaultCavity, cavityOptic, solveCavity, fitCavity, readCavity, moveOptics, cavityPlate } from './cavity.mjs';
 
 function close(a, b, tolerance = 1e-8) {
   assert.ok(Math.abs(a - b) < tolerance, `${a} vs ${b}`);
@@ -233,4 +233,57 @@ test('each transmitting optic reports index and beam radii at its midpoint', () 
   });
   assert.notEqual(results[0].regions[0].n, results[1].regions[0].n);
   assert.notEqual(results[0].regions[0].midpointRadii.T, results[1].regions[0].midpointRadii.T);
+});
+
+test('standing-wave mirrors keep their roles through repeated moves and length edits', () => {
+  const model = symmetric();
+  model.elements.push(cavityOptic('mirror', 100));
+  const move = (m, i, z) => moveOptics(m, new Map([[i, z]]));
+  const near = move(model, 2, 199.9);
+  for (const z of [200, 201, 230, 0, -1]) assert.equal(move(near, 2, z), null);
+  assert.equal(move(near, 0, 5), null);
+  assert.equal(move(near, 1, 199.9), null);
+  assert.equal(move(near, 1, 180), null);
+  const longer = move(near, 1, 220);
+  assert.equal(longer.length, 220);
+  assert.deepEqual(longer.elements.map((e) => e.z), [0, 220, 199.9]);
+  assert.equal(solveCavity(longer).error, '');
+  assert.equal(move(defaultCavity(), 2, 105), null); // Would cut through the crystal.
+});
+
+test('legacy projects infer endpoints once and ring mirrors can move freely', () => {
+  const legacy = symmetric();
+  legacy.elements.reverse();
+  for (const e of legacy.elements) delete e.role;
+  legacy.elements.push(cavityOptic('flat', 120));
+  const model = readCavity(legacy);
+  assert.deepEqual(model.elements.map((e) => e.role), ['end', 'start', undefined]);
+  assert.deepEqual(readCavity(JSON.parse(JSON.stringify(model))), model);
+  const ring = readCavity({ ...model, trip: 'ring' });
+  assert.ok(ring.elements.every((e) => !e.role));
+  const moved = moveOptics(ring, new Map([[0, 170], [1, 40]]));
+  assert.equal(moved.length, 200);
+  assert.equal(solveCavity(moved).error, '');
+  model.elements[0].z = 120;
+  model.elements[2].z = 200;
+  assert.throws(() => readCavity(model), /end mirror/);
+  assert.match(solveCavity(model).error, /end mirror/);
+});
+
+test('interior plane and spherical mirrors have zero and thin-lens power on both passes', () => {
+  const model = symmetric();
+  const bare = solveCavity(model);
+  model.elements.push(cavityOptic('flat', 70));
+  const plane = solveCavity(model);
+  assert.equal(plane.error, '');
+  assert.deepEqual(plane.stations.map((s) => s.z), [0, 70, 200, 330]);
+  model.elements[2].type = 'mirror';
+  model.elements[2].radius = 800;
+  const curved = solveCavity(model);
+  model.elements[2] = { ...cavityOptic('lens', 70), focal: 400 };
+  const lens = solveCavity(model);
+  for (const axis of ['T', 'S']) {
+    close(plane.axes[axis].trace, bare.axes[axis].trace);
+    assert.deepEqual(curved.axes[axis], lens.axes[axis]);
+  }
 });
