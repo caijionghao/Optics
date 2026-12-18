@@ -1,3 +1,4 @@
+import { createCavityBench } from './cavity-bench.mjs';
 import { isCavityMirror, isCavityPlate, cavityPlate, solveCavity, readCavity } from './cavity.mjs';
 
 const rad = Math.PI / 180;
@@ -60,7 +61,7 @@ export function startLayout(model) {
   const saved = model.layout;
   if (Array.isArray(saved) && saved.length === mirrors.length &&
       legs.every((l, i) => near(distance(saved[i], saved[(i+1) % saved.length]), l)))
-    return saved.map(({ x, y }) => ({ x, y, tilt: 0 }));
+    return structuredClone(saved);
   let points;
   if (ring) {
     // Respect the crossed branch of the four-mirror preset.
@@ -78,7 +79,7 @@ export function startLayout(model) {
       points.push(along(points.at(-1), heading, length));
     }
   }
-  return points.map((p) => ({ ...p, tilt: 0 }));
+  return points;
 }
 
 // The inward normal bisects directions to the previous and next centers.
@@ -89,24 +90,15 @@ export function reflectAt(points, i, ring) {
   const next = points[i+1] ?? (ring ? points[0] : before);
   const back = direction(p, before);
   const turn = wrap(direction(p, next) - back);
-  const normal = back + turn / 2 + p.tilt * rad;
-  const outgoing = 2 * normal - back;
-  const error = wrap(outgoing - direction(p, next));
-  const length = distance(p, next);
-  // Intersect the reflected chief ray with a transverse plane through
-  // the next vertex. Do not extrapolate a missed ray through other optics.
-  const forward = Math.cos(error) > 1e-8;
-  const miss = forward ? length * Math.tan(error) : Infinity;
-  const ray = along(p, outgoing, forward ? Math.min(length / Math.cos(error), 2 * length) : length);
-  return { normal, angle: Math.abs(turn) / (2 * rad), outgoing, miss, ray, error };
+  return { normal: back + turn / 2, angle: Math.abs(turn) / (2 * rad) };
 }
 
 export function evaluateLayout(model, points) {
   const mirrors = stations(model);
   const ring = model.trip === 'ring';
   if (points.length !== mirrors.length || points.length < (ring ? 3 : 2) ||
-      points.some((p) => ![p.x, p.y, p.tilt].every(Number.isFinite) || Math.abs(p.tilt) >= 90))
-    throw Error('Use finite coordinates and mirror rotations strictly between −90° and 90°.');
+      points.some((p) => ![p.x, p.y].every(Number.isFinite)))
+    throw Error('Use finite mirror coordinates.');
   const path = points.map((p, i) => ({ ...p, ...reflectAt(points, i, ring), index: mirrors[i].index }));
   const legs = legLengths(model, mirrors);
   const lengths = legs.map((_, i) => distance(points[i], points[(i+1) % points.length]));
@@ -115,8 +107,6 @@ export function evaluateLayout(model, points) {
     return { ...result, error: 'Separate coincident mirrors.' };
   if (path.some((p) => p.angle >= 89.999999))
     return { ...result, error: 'Move the grazing mirror away from the straight beam line.' };
-  if (path.some((p) => Math.abs(p.error) > 1e-9))
-    return { ...result, error: 'The ray misses a mirror center. Align the mirrors to close the path.' };
 
   const length = lengths.reduce((s, l) => s + l, 0);
   // The coordinate origin may sit partway along the ring return leg.
@@ -161,7 +151,7 @@ function scene(model, result, selected, camera) {
   const { path, lengths, trial, solution } = result;
   const points = path.map(camera.map);
   const ring = model.trip === 'ring';
-  const traces = [], optics = [], rays = [], labels = [];
+  const traces = [], optics = [], labels = [];
   const peak = solution ? Math.max(...solution.axes.T.samples.map((p) => p.w), 1) : 1;
   const originalLengths = legLengths(model, stations(model));
   const origin = trial ?? model;
@@ -201,11 +191,6 @@ function scene(model, result, selected, camera) {
   for (const [i, m] of path.entries()) {
     const p = points[i], active = selected === i;
     const n = -m.normal;
-    const handle = along(p, n, 43);
-    if (Math.abs(m.error) > 1e-9) {
-      const end = camera.map(m.ray);
-      rays.push(line(p, end, 'xy-ray'), `<circle class="xy-miss" cx="${end.x}" cy="${end.y}" r="4"/>`);
-    }
     const e = model.elements[m.index];
     const sag = e.type === 'flat' || e.type === 'cylinderS' ? 0 : 5 * Math.sign(e.radius);
     const tag = along(p, n + Math.PI, 30);
@@ -214,14 +199,11 @@ function scene(model, result, selected, camera) {
         <circle cx="${p.x}" cy="${p.y}" r="22" fill="transparent"/>
         <path transform="translate(${p.x} ${p.y}) rotate(${n/rad})" d="M${sag} -16Q${-sag} 0 ${sag} 16"/>
         <text x="${tag.x}" y="${tag.y+5}">${m.index+1}</text></g>`);
-    if (active) labels.push(`<g data-turn="${i}" class="xy-turn">${line(p,handle,'xy-normal')}
-      <circle cx="${handle.x}" cy="${handle.y}" r="18" fill="transparent"/>
-      <circle cx="${handle.x}" cy="${handle.y}" r="7" class="xy-knob"><title>Rotate mirror</title></circle></g>`);
   }
-  return [...traces,...optics,...rays,...labels].join('');
+  return [...traces,...optics,...labels].join('');
 }
 
-export function openLayout(model, selected, apply) {
+export function openLayout(model, selected, apply, opticsList) {
   const initial = startLayout(model);
   let points = structuredClone(initial);
   let active = Math.max(0, stations(model).findIndex((e) => e.index === selected));
@@ -234,15 +216,17 @@ export function openLayout(model, selected, apply) {
     <span class="field-box"><input type="number" step="any" required data-axis="${key}"><span class="field-unit">${unit}</span></span></label>`;
   dialog.innerHTML = `<div class="panel-header"><h2>2D cavity layout</h2>${button('reset','Reset layout')}</div>
     <div class="xy-body">
-    <p class="help">Drag mirrors to move them. Drag the round handle to rotate the selected mirror. Coordinates are in mm, with Y pointing up.</p>
+    <p class="help">Drag mirror centers or edit X and Y. The beam passes through each mirror center in bench order. Incidence angles update automatically.</p>
     <svg class="xy-canvas" role="group" aria-label="Mirror positions and centered beam path"></svg>
-    <div class="xy-info"><strong data-status role="status"></strong>${button('align','Align mirrors')}</div>
+    <div class="xy-info"><strong data-status role="status"></strong></div>
     <div class="xy-inputs"><label class="field"><span class="field-label">Mirror</span><span class="field-box"><select>
     ${stations(model).map((e,i) => `<option value="${i}">${e.index+1}</option>`).join('')}</select></span></label>
-    ${field('x','X','mm')}${field('y','Y','mm')}${field('tilt','Rotation offset','°')}</div>
+    ${field('x','X','mm')}${field('y','Y','mm')}</div>
     <div class="xy-readout"></div>
-    <p class="help">The green band shows the enlarged tangential envelope. Orange shows the reflected direction at a rotated mirror. Miss is measured across the next beam station. The centered path assumes straight travel through lenses and plates.</p>
-    <p class="help">Applying updates positions and incidence angles and clears travel bounds. Other optics follow their leg proportionally. Standing-wave end mirrors return the beam at normal incidence.</p>
+    <details class="xy-preview"><summary>1D bench and optic spacing</summary>
+      <div class="xy-unfolded" inert></div><div class="optic-list cavity-list-panel"></div>
+    </details>
+    <p class="help">The band shows the enlarged tangential beam. Other optics follow their leg proportionally. Applying clears travel bounds.</p>
     </div><div class="xy-actions">${button('cancel','Cancel')}<button class="button primary" data-xy="apply">Apply layout</button></div>`;
   document.body.append(dialog);
   const get = (s) => dialog.querySelector(s);
@@ -250,8 +234,20 @@ export function openLayout(model, selected, apply) {
   const select = get('select');
   const fields = [...dialog.querySelectorAll('input')];
   const save = get('[data-xy="apply"]');
+  const preview = get('.xy-preview');
+  const bench = createCavityBench({});
+  get('.xy-unfolded').append(bench.svg);
+  function updatePreview() {
+    preview.hidden = !!result.error;
+    if (!preview.open || result.error) return;
+    const index = result.path[active].index;
+    bench.draw(result.trial, result.solution, index, new Map());
+    get('.optic-list').innerHTML = opticsList(result.trial, index, true);
+  }
+  preview.addEventListener('toggle', updatePreview);
   function draw() {
     result = evaluateLayout(model, points);
+    updatePreview();
     const m = result.path[active];
     const width = Math.max(260, svg.clientWidth || 640), height = svg.clientHeight || 330;
     svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
@@ -267,17 +263,11 @@ export function openLayout(model, selected, apply) {
     const axes = result.solution?.axes;
     const stable = axes?.T.stable && axes?.S.stable;
     const status = get('[data-status]');
-    status.textContent = result.error || (stable ? 'Closed · Stable on both axes' : 'Closed · Unstable on ' +
+    status.textContent = result.error || (stable ? 'Stable on both axes' : 'Unstable on ' +
       ['T','S'].filter((a) => !axes[a].stable).join(' and '));
     status.classList.toggle('xy-warning', !!result.error || !stable);
     save.disabled = !!result.error;
-    const details = [`${model.trip === 'ring' ? 'Perimeter' : 'One way'} ${label(result.lengths.reduce((a,b) => a+b,0))} mm`];
-    if (Math.abs(m.error) > 1e-9) {
-      details.push(`Ray error ${fmt(m.error/rad)}°`, Number.isFinite(m.miss) ?
-        `Miss ${label(Math.abs(m.miss))} mm` : 'Ray points away');
-    } else details.push(`Incidence ${fmt(m.angle)}°`);
-    if (!result.error && result.path.some((p) => !near(p.angle, Math.abs(model.elements[p.index].angle))))
-      details.push('New incidence angles');
+    const details = [`Mirror ${m.index+1} incidence ${fmt(m.angle)}°`];
     if (!result.error) details.push(`Half traces T ${label(axes.T.trace)} · S ${label(axes.S.trace)}`);
     get('.xy-readout').textContent = details.join('   /   ');
   }
@@ -286,8 +276,8 @@ export function openLayout(model, selected, apply) {
     input.addEventListener('input', () => { input.setCustomValidity(''); save.disabled = true; });
     input.addEventListener('change', () => {
       const key = input.dataset.axis, v = input.valueAsNumber;
-      if (!Number.isFinite(v) || (key === 'tilt' ? Math.abs(v) >= 90 : Math.abs(v) > 1e9)) {
-        input.setCustomValidity(key === 'tilt' ? 'Use a rotation between −90° and 90°.' : 'Enter a finite coordinate within ±10⁹ mm.');
+      if (!Number.isFinite(v) || Math.abs(v) > 1e9) {
+        input.setCustomValidity('Enter a finite coordinate within ±10⁹ mm.');
         input.reportValidity();
         return;
       }
@@ -299,7 +289,6 @@ export function openLayout(model, selected, apply) {
     const action = event.target.closest('[data-xy]')?.dataset.xy;
     if (action === 'cancel') dialog.close();
     if (action === 'reset') { points = structuredClone(initial); draw(); }
-    if (action === 'align') { points.forEach((p) => p.tilt = 0); draw(); }
     if (action === 'apply' && !save.disabled && result.trial) {
       dialog.close();
       apply(result.trial, result.path[active].index);
@@ -310,28 +299,22 @@ export function openLayout(model, selected, apply) {
     return { x: event.clientX - left, y: event.clientY - top };
   };
   svg.addEventListener('pointerdown', (event) => {
-    const node = event.target.closest('[data-vertex],[data-turn]');
+    const node = event.target.closest('[data-vertex]');
     if (!node || drag || event.button !== 0) return;
     event.preventDefault();
-    active = Number(node.dataset.vertex ?? node.dataset.turn);
+    active = Number(node.dataset.vertex);
     const start = locate(event);
     const p = points[active];
-    drag = { id: event.pointerId, start, p: { ...p }, turn: node.dataset.turn !== undefined,
-      heading: direction(camera.map(p), start) };
+    drag = { id: event.pointerId, start, p: { ...p } };
     svg.setPointerCapture(event.pointerId);
     draw();
   });
   svg.addEventListener('pointermove', (event) => {
     if (!drag || drag.id !== event.pointerId) return;
     const at = locate(event);
-    const { start, p, turn, heading } = drag;
-    if (turn) {
-      const delta = wrap(heading - direction(camera.map(p), at)) / rad;
-      points[active].tilt = Math.max(-89.99, Math.min(89.99, Math.round((p.tilt + delta)*100)/100));
-    } else {
-      points[active].x = fmt(p.x + (at.x - start.x) / camera.scale);
-      points[active].y = fmt(p.y - (at.y - start.y) / camera.scale);
-    }
+    const { start, p } = drag;
+    points[active].x = fmt(p.x + (at.x - start.x) / camera.scale);
+    points[active].y = fmt(p.y - (at.y - start.y) / camera.scale);
     draw();
   });
   for (const type of ['pointerup','pointercancel','lostpointercapture']) svg.addEventListener(type, (event) => {

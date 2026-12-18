@@ -1,6 +1,7 @@
 import { openLayout } from './cavity-layout.mjs';
 import {
   cavityTypes,
+  cavityStations,
   opticName,
   cavityOptic,
   defaultCavity,
@@ -200,7 +201,7 @@ export function createCavityView(root) {
         return `<div class="ring-fold"><svg viewBox="0 0 250 140" aria-label="Saved mirror positions" role="img">
           <path d="M${positions.join(' L')}${layout.trip === 'ring' ? 'Z' : ''}" stroke="var(--accent)" stroke-width="2" fill="none"/>
           ${positions.map(([x,y],i) => `<circle cx="${x}" cy="${y}" r="5" fill="var(--violet)"/><text x="${x+8}" y="${y-6}" fill="currentColor">${layout.elements.indexOf(mirrors[i])+1}</text>`).join('')}</svg>
-          <p class="help">Saved 2D positions · Reopen 2D layout to check alignment after edits.</p></div>`;
+          <p class="help">Saved 2D positions</p></div>`;
       }
     }
     if (layout.trip !== 'ring') return '';
@@ -210,7 +211,7 @@ export function createCavityView(root) {
     if (mirrors.length !== preset.elements.length || Math.abs(layout.length - preset.length) > 1e-6 ||
         mirrors.some((e, i) => Math.abs(e.z - preset.elements[i].z) > 1e-6 ||
           Math.abs(e.angle - preset.elements[i].angle) > 1e-6))
-      return '<p class="help">Custom ring · Use 2D layout to align mirrors after changing leg lengths.</p>';
+      return '<p class="help">Custom ring · Open 2D layout to calculate incidence angles from mirror positions.</p>';
     const points = bow ? [[25, 16], [225, 16], [25, 76], [225, 76]] :
       [[25, 128], [225, 128], [125, 16]];
     return `<div class="ring-fold"><svg viewBox="0 0 250 ${bow ? 92 : 144}" role="img"
@@ -219,8 +220,7 @@ export function createCavityView(root) {
       ${points.map(([x, y], i) => `<circle cx="${x}" cy="${y}" r="5" fill="var(--violet)"/>
         <text x="${x + (x < 100 ? -17 : 10)}" y="${y + 4}" fill="currentColor">${layout.elements.indexOf(mirrors[i]) + 1}</text>`).join('')}
       </svg><p class="help">${bow ? 'Bow tie · The crossing is free space.' : 'Triangular ring'}<br>
-      Mirror legs in circuit order (mm)<br>${mirrors.map((e, i) =>
-        fmt((mirrors[i+1]?.z ?? layout.length) - e.z)).join(' → ')}</p></div>`;
+      Mirrors numbered by optic ID</p></div>`;
   }
 
   function settings() {
@@ -251,25 +251,26 @@ export function createCavityView(root) {
     return `${base} · ${o.type === 'window' ? fmt(o.length) + ' mm normal thickness · ' : ''}${fmt(p.length)} mm in material`;
   }
 
-  function opticsList() {
+  function opticsList(layout = model, active = selected, preview = false) {
+    const tag = preview ? 'div' : 'button';
     return (
-      model.elements
-        .map((o, i) => ({ o, i }))
-        .sort((a, b) => a.o.z - b.o.z)
-        .map(({ o, i }) => {
+      cavityStations(layout)
+        .map(({ o, i, spacing, from, returning }) => {
+          const relative = spacing == null ? (o.z === 0 ? 'Path origin' : 'First optic') :
+            `${returning ? 'Return · ' : ''}${fmt(spacing)} mm from optic ${from + 1}`;
           const plate = isCavityPlate(o);
           const details = plate
             ? plateDetails(o)
             : o.type === 'lens'
               ? `f = ${fmt(o.focal)} mm`
               : o.type === 'flat'
-                ? 'Plane surface'
+                ? `Plane · ${fmt(o.angle)}° incidence`
                 : `R = ${fmt(o.radius)} mm · ${fmt(o.angle)}° incidence`;
-          return `<div class="optic-row ${selected === i ? 'active' : ''}"><button type="button" class="optic-link"
-        data-coptic="${i}" aria-pressed="${selected === i}">
+          return `<div class="optic-row ${active === i ? 'active' : ''}"><${tag} class="optic-link"
+        ${preview ? '' : `type="button" data-coptic="${i}" aria-pressed="${active === i}"`}>
         <span class="optic-symbol">${icon(plate ? 'window' : isCavityMirror(o) ? 'mirror' : 'lens', 17)}</span>
-        <span><strong>${i + 1} · ${opticName(o)}</strong><small>${details}</small></span>
-        <span class="optic-position">${fmt(o.z)} mm</span></button></div>`;
+        <span><strong>${i + 1} · ${opticName(o)}</strong><small>${details}</small><small class="c-spacing">${relative}</small></span>
+        <span class="optic-position">z = ${fmt(o.z)} mm</span></${tag}></div>`;
         })
         .join('') || '<p class="help">Add an optic to start building the cavity.</p>'
     );
@@ -580,7 +581,7 @@ export function createCavityView(root) {
           mapMax = trial.length * (trial.trip === 'standing' ? 2 : 1);
           guidance = '2D layout applied. Travel bounds cleared for the new path.';
           render();
-        });
+        }, opticsList);
       } catch (err) {
         get('c-design').textContent = err.message;
       }

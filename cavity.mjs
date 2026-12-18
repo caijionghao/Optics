@@ -103,6 +103,17 @@ export function defaultCavity() {
     ],
   };
 }
+// Distances follow optical order, even when elements were added out of order.
+// A plate's station is its entrance, so this is not the intervening air gap.
+export function cavityStations(model) {
+  const ordered = model.elements.map((o, i) => ({ o, i })).sort((a, b) => a.o.z - b.o.z);
+  return ordered.map(({ o, i }, j) => {
+    const previous = ordered[j - 1] ?? (model.trip === 'ring' ? ordered.at(-1) : null);
+    const spacing = previous ? o.z - previous.o.z + (j === 0 ? model.length : 0) : null;
+    return { o, i, spacing, from: previous?.i, returning: j === 0 && model.trip === 'ring' };
+  });
+}
+
 export function readCavity(raw) {
   if (
     !raw ||
