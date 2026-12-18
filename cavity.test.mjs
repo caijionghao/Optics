@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultCavity, cavityOptic, solveCavity, fitCavity, readCavity, moveOptics, cavityPlate, designMirrors, designWithPlateRotation, suggestStability, referenceCavity } from './cavity.mjs';
+import { defaultCavity, cavityOptic, solveCavity, fitCavity, readCavity, moveOptics, cavityPlate, designMirrors, designWithPlateRotation, suggestStability, referenceCavity, ringPreset } from './cavity.mjs';
 
 function close(a, b, tolerance = 1e-8) {
   assert.ok(Math.abs(a - b) < tolerance, `${a} vs ${b}`);
@@ -404,5 +404,74 @@ test('rotating one plate can recover a tight waist while keeping the orthogonal 
       assert.ok(axes.T.waists.some((w) => Math.abs(w.w - T) < 1e-6 && Math.abs(w.z - 100) < 1e-6));
       assert.equal(model.elements[1].plane, 'T');
     }
+  }
+});
+
+for (const kind of ['triangle', 'bowtie']) {
+  test(kind + ' closes geometrically and recovers from plane folds at fixed locations', () => {
+    const model = ringPreset(defaultCavity(), kind);
+    const points = kind === 'triangle'
+      ? [[0, 0], [200, 0], [100, Math.sqrt(150 ** 2 - 100 ** 2)]]
+      : [[0, 0], [200, 0], [0, 60], [200, 60]];
+    let distance = 0;
+    for (const [i, [x, y]] of points.entries()) {
+      const [a, b] = points[(i + points.length - 1) % points.length];
+      const [c, d] = points[(i + 1) % points.length];
+      const cos = ((a-x)*(c-x) + (b-y)*(d-y)) / (Math.hypot(a-x, b-y) * Math.hypot(c-x, d-y));
+      close(model.elements[i].angle, Math.acos(cos) * 90 / Math.PI);
+      close(model.elements[i].z, distance);
+      distance += Math.hypot(c-x, d-y);
+    }
+    close(distance, model.length);
+    checkDesign(model);
+    for (const e of model.elements) e.type = 'flat';
+    assert.equal(solveCavity(model, false).axes.T.stable, false);
+    const repaired = suggestStability(model);
+    checkDesign(repaired);
+    assert.deepEqual(repaired.elements.map((e) => e.z), model.elements.map((e) => e.z));
+  });
+
+  test(kind + ' fits single and simultaneous waists, including the return leg and a crystal', () => {
+    const model = ringPreset(defaultCavity(), kind);
+    const target = { z: 100, dz: 1, dw: 2, T: 200 };
+    function verify(request) {
+      const before = structuredClone(model);
+      const trial = designMirrors(model, request);
+      const axes = checkDesign(trial);
+      assert.deepEqual(model, before);
+      assert.equal(trial.elements.length, model.elements.length);
+      for (const [i, e] of trial.elements.entries()) {
+        assert.equal(e.angle, model.elements[i].angle);
+        assert.equal(e.z, model.elements[i].z);
+        if (request.keepPlanes && model.elements[i].type === 'flat') assert.equal(e.type, 'flat');
+      }
+      for (const a of ['T', 'S']) {
+        if (request[a] == null) continue;
+        assert.ok(axes[a].waists.some((w) =>
+          Math.abs(w.z - request.z) <= request.dz && Math.abs(w.w - request[a]) <= request.dw));
+      }
+    }
+    for (const T of [50, 100, 150, 200, 250, 300, 350, 400]) verify({ ...target, T });
+    verify({ ...target, S: 200 });
+    verify({ ...target, T: null, S: 200 });
+    verify({ ...target, z: model.length - 1 });
+    verify({ ...target, T: 50, keepPlanes: true });
+    assert.equal(designMirrors(model, { ...target, keepPlanes: true }), null);
+    assert.equal(designMirrors(model, { ...target, z: model.length + 1 }), null);
+    model.elements.push(cavityOptic('brewster', 90));
+    verify(target);
+  });
+}
+
+test('custom rings with five, six and eight mirrors solve independently of array order', () => {
+  for (const n of [5, 6, 8]) {
+    const elements = Array.from({ length: n }, (_, i) => ({
+      ...cavityOptic('flat', 100 * i), angle: 90 - 180 / n,
+    })).reverse();
+    const model = { ...defaultCavity(), trip: 'ring', length: 100 * n, elements };
+    const trial = designMirrors(model, { T: 200, z: 50, dz: 1, dw: 2 });
+    const axes = checkDesign(trial);
+    assert.deepEqual(trial.elements.map((e) => e.z), elements.map((e) => e.z));
+    assert.ok(axes.T.waists.some((w) => Math.abs(w.z - 50) <= 1 && Math.abs(w.w - 200) <= 2));
   }
 });

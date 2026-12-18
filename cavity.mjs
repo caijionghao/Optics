@@ -215,7 +215,8 @@ function path(model) {
         e.type === 'lens' ? 1 / e.focal : ['mirror', 'cylinderT'].includes(e.type) ? 2 / (e.radius * cos) : 0;
       const s =
         e.type === 'lens' ? 1 / e.focal : ['mirror', 'cylinderS'].includes(e.type) ? (2 * cos) / e.radius : 0;
-      steps.push({ T: [1, 0, -t, 1], S: [1, 0, -s, 1], optic: e.type, role: e.role });
+      steps.push({ T: [1, 0, -t, 1], S: [1, 0, -s, 1], optic: e.type, role: e.role,
+        mirrorIndex: model.trip === 'ring' && isCavityMirror(e) ? model.elements.indexOf(e) : null });
     }
   }
   drift(model.length - z);
@@ -384,6 +385,127 @@ function waistScore(target) {
     );
 }
 
+// Fixed in-plane folds. The bow tie visits (0,0), (200,0), (0,60),
+// (200,60) in order. The triangle has a 200 mm base and 150 mm sides.
+export function ringPreset(model, kind) {
+  const bow = kind === 'bowtie';
+  if (!bow && kind !== 'triangle') throw Error('Unknown ring layout.');
+  const leg = bow ? Math.hypot(200, 60) : 150;
+  const angle = (bow ? Math.atan2(60, 200) : Math.acos(100 / leg)) * 90 / Math.PI;
+  const length = bow ? 400 + 2 * leg : 200 + 2 * leg;
+  const positions = bow ? [0, 200, 200 + leg, 400 + leg] : [0, 200, 200 + leg];
+  const elements = positions.map((z, i) => ({
+    ...cavityOptic(i < 2 ? 'mirror' : 'flat', z),
+    angle: !bow && i === 2 ? 90 - 2 * angle : angle,
+    radius: 2 * length,
+  }));
+  return { ...model, trip: 'ring', length, elements };
+}
+
+function reciprocal([x, y]) {
+  const norm = x * x + y * y;
+  return [x / norm, -y / norm];
+}
+
+// Cut the circuit at the target waist. For each mirror pair propagate
+// forward to the first and backward to the second. Reflection subtracts
+// real power from 1/Q. The imaginary part after propagation between them
+// fixes the first power up to two roots. The second closes the real part.
+function ringPairs(model, steps, target, consider) {
+  const adjustable = (i) => i != null && (!target.keepPlanes || model.elements[i].type !== 'flat');
+  let z = 0;
+  for (const [i, step] of steps.entries()) {
+    if (!step.length) continue;
+    const offset = target.z - z;
+    z += step.length;
+    if (offset < 0 || offset > step.length) continue;
+    const loop = [...steps.slice(i + 1), ...steps.slice(0, i)];
+    for (const axis of ['T', 'S']) {
+      if (target[axis] == null) continue;
+      const y = Math.PI * target[axis] ** 2 / model.wavelength;
+      let q = [-offset / step.n, y];
+      const after = [];
+      for (let j = loop.length - 1; j >= 0; j--) {
+        after[j] = reciprocal(q);
+        const [a, b, c, d] = loop[j][axis];
+        q = transform(q, [d, -b, -c, a]);
+      }
+      q = [(step.length - offset) / step.n, y];
+      for (const [j, first] of loop.entries()) {
+        const [v, im] = reciprocal(q);
+        q = transform(q, first[axis]);
+        if (!adjustable(first.mirrorIndex)) continue;
+        let matrix = identity;
+        for (let k = j + 1; k < loop.length; k++) {
+          const second = loop[k];
+          const [a, b] = matrix;
+          const between = matrix;
+          matrix = multiply(second[axis], matrix);
+          if (!adjustable(second.mirrorIndex) || !b) continue;
+          const [out, imagOut] = after[k];
+          const discriminant = im / imagOut - (b * im) ** 2;
+          if (!(discriminant >= 0)) continue;
+          for (const sign of [-1, 1]) {
+            const h = (sign * Math.sqrt(discriminant) - a) / b;
+            const [arriving] = reciprocal(transform(reciprocal([h, im]), between));
+            const elements = model.elements.slice();
+            for (const [index, power] of [[first.mirrorIndex, v - h], [second.mirrorIndex, arriving - out]]) {
+              const e = elements[index];
+              const cos = Math.cos(e.angle * Math.PI / 180);
+              elements[index] = Math.abs(power * model.length) < 1e-12
+                ? { ...e, type: 'flat' }
+                : { ...e, type: 'mirror', radius: 2 * (axis === 'T' ? 1 / cos : cos) / power };
+            }
+            consider({ ...model, elements });
+          }
+        }
+      }
+    }
+  }
+}
+
+function designRing(model, steps, target, score) {
+  let best = null, quality = -Infinity;
+  function consider(trial) {
+    if (trial.elements.some((e) => !Number.isFinite(e.radius) || !e.radius)) return;
+    const result = designSolve(trial);
+    const stability = margin(result);
+    if (!(stability > 0 && score(result) <= 1)) return;
+    const changes = trial.elements.filter((e, i) => e.type !== model.elements[i].type).length;
+    const value = stability / (1 + changes);
+    if (value > quality) {
+      best = trial;
+      quality = value;
+    }
+  }
+  consider(model);
+  if (best) return best;
+  ringPairs(model, steps, target, consider);
+  if (best) return best;
+  // A long return arm can make two real powers insufficient. Sample one
+  // extra curvature and re-solve the pair, with a bounded interactive cost.
+  const mirrors = model.elements.filter((e) => isCavityMirror(e) && (!target.keepPlanes || e.type !== 'flat'));
+  if (mirrors.length < 3) return null;
+  const budget = Math.min(64, Math.floor(4000 / mirrors.length ** 3));
+  for (let n = 1; n <= budget; n++) {
+    const radius = model.length / (n * 0.25);
+    for (const e of mirrors) {
+      const elements = model.elements.slice();
+      elements[elements.indexOf(e)] = { ...e, type: 'mirror', radius };
+      const trial = { ...model, elements };
+      ringPairs(trial, path(trial).steps, target, consider);
+    }
+    // A matched return pair preserves symmetry in a four-fold bow tie.
+    if (mirrors.length === 4) {
+      const elements = model.elements.map((e) => mirrors.includes(e) ? { ...e, type: 'mirror', radius } : e);
+      const trial = { ...model, elements };
+      ringPairs(trial, path(trial).steps, target, consider);
+    }
+    if (quality > 0.1) break;
+  }
+  return best;
+}
+
 // Match the wavefront on both end mirrors by propagating from a real waist
 // through the intervening optics. Q is reduced, so Im Q at a waist is
 // pi*w^2/lambda0 even inside a crystal. Invert matrices towards the start.
@@ -391,7 +513,7 @@ export function designMirrors(model, target) {
   const score = waistScore(target);
   const { steps, forwardCount, error } = path(model);
   if (error) throw Error(error);
-  if (model.trip !== 'standing') throw Error('Use position fitting for a ring.');
+  if (model.trip === 'ring') return designRing(model, steps, target, score);
   const interior = steps.slice(1, forwardCount - 1);
   let z = 0;
   for (const [i, step] of interior.entries()) {
@@ -572,6 +694,13 @@ export function suggestStability(model, variables = []) {
   }
   consider(model);
   if (best) return best;
+  // Changing a ring leg alone can invalidate the physical fold.
+  // Prefer curvature changes at the original incidence angles.
+  if (model.trip === 'ring' && nearest) {
+    for (const [i, e] of model.elements.entries())
+      if (isCavityMirror(e)) mirrorTrials(model, i, consider);
+    if (best) return best;
+  }
   for (const [index, e] of model.elements.entries()) {
     if (e.role === 'start') continue;
     const limit = e.role === 'end' ? 2 : 1;

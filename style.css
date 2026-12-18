@@ -467,3 +467,5 @@ dialog .panel-header { border-bottom: 1px solid var(--line); }
 #c-design > div { margin-block: 5px; }
 .cavity-list-panel .panel-header { flex-wrap: wrap; padding-block: 8px; }
 .cavity-list-panel .panel-header > div { display: flex; flex-wrap: wrap; gap: 5px; }
+.ring-choices, .ring-fold { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.ring-fold svg { width: min(230px, 100%); font: 12px var(--mono); }

@@ -8,6 +8,7 @@ import {
   fitCavity,
   suggestStability,
   referenceCavity,
+  ringPreset,
   designMirrors,
   designWithPlateRotation,
   moveOptics,
@@ -118,13 +119,14 @@ export function createCavityView(root) {
         if (old?.z !== e.z) edits.push('z = ' + fmt(e.z) + ' mm');
         if (isCavityMirror(e) && e.type !== 'flat' && (old?.type !== e.type || old.radius !== e.radius))
           edits.push('R = ' + fmt(e.radius) + ' mm');
+        if (isCavityMirror(e) && old?.angle !== e.angle) edits.push(fmt(e.angle) + '° incidence');
         if (isCavityPlate(e) && old?.plane !== e.plane) edits.push('Incidence plane ' + e.plane);
         if (e.type === 'lens' && old?.focal !== e.focal) edits.push('f = ' + fmt(e.focal) + ' mm');
         return edits.length ? [`${i+1} · ${edits.join(', ')}`] : [];
       });
       const waists = axes.map((a) => a + ' ' + (result.axes[a].waists.map((w) =>
         fmt(w.w) + ' µm at ' + fmt(w.z) + ' mm').join(', ') || 'no waist on path'));
-      message = `<strong>${guidance}</strong><br>${changes.join('<br>') || 'Current settings already match.'}
+      message = `<strong>${guidance}</strong>${foldDiagram(proposal)}<br>${changes.join('<br>') || 'Current settings already match.'}
         <br>Stable · ${traces(result)}<br>${waists.join('<br>')}
         <div>${action('apply', 'Apply changes')} ${action('cancel', 'Cancel')}</div>`;
     } else {
@@ -138,7 +140,7 @@ export function createCavityView(root) {
         message += '<div>' + action('reference', 'Preview stable replacement') + '</div>';
       if (previous) message += '<div>' + action('undo', 'Undo design') + '</div>';
     }
-    get('c-design').innerHTML = message;
+    get('c-design').innerHTML = (proposal ? '' : foldDiagram(model)) + message;
   }
 
   function largestGap() {
@@ -181,13 +183,37 @@ export function createCavityView(root) {
   });
   observer.observe(bench.svg);
 
+  function foldDiagram(layout) {
+    if (layout.trip !== 'ring') return '';
+    const mirrors = layout.elements.filter(isCavityMirror).sort((a, b) => a.z - b.z);
+    const bow = mirrors.length === 4;
+    const preset = ringPreset(layout, bow ? 'bowtie' : 'triangle');
+    if (mirrors.length !== preset.elements.length || Math.abs(layout.length - preset.length) > 1e-6 ||
+        mirrors.some((e, i) => Math.abs(e.z - preset.elements[i].z) > 1e-6 ||
+          Math.abs(e.angle - preset.elements[i].angle) > 1e-6))
+      return '<p class="help">Custom ring · Check fold angles and physical closure after changing leg lengths.</p>';
+    const points = bow ? [[25, 16], [225, 16], [25, 76], [225, 76]] :
+      [[25, 128], [225, 128], [125, 16]];
+    return `<div class="ring-fold"><svg viewBox="0 0 250 ${bow ? 92 : 144}" role="img"
+      aria-label="${bow ? 'Crossed bow tie' : 'Triangular ring'} in circuit order">
+      <polygon points="${points.join(' ')}" fill="none" stroke="var(--accent)" stroke-width="2"/>
+      ${points.map(([x, y], i) => `<circle cx="${x}" cy="${y}" r="5" fill="var(--violet)"/>
+        <text x="${x + (x < 100 ? -17 : 10)}" y="${y + 4}" fill="currentColor">${layout.elements.indexOf(mirrors[i]) + 1}</text>`).join('')}
+      </svg><p class="help">${bow ? 'Bow tie · The crossing is free space.' : 'Triangular ring'}<br>
+      Mirror legs in circuit order (mm)<br>${mirrors.map((e, i) =>
+        fmt((mirrors[i+1]?.z ?? layout.length) - e.z)).join(' → ')}</p></div>`;
+  }
+
   function settings() {
     return `<div class="cavity-settings-grid">
       ${field('Target vacuum wavelength', 'wavelength', model.wavelength, 'nm')}
       ${select('Round trip', 'trip', option('standing', 'Standing wave', model.trip) + option('ring', 'Ring', model.trip))}
       ${field(model.trip === 'ring' ? 'Ring perimeter' : 'One-way length', 'length', model.length, 'mm')}
       ${field('Preview launch waist', 'seed', model.seed, 'µm')}
-      </div><p class="help">The target wavelength drives the two-axis Gaussian ABCD calculation and material dispersion.
+      </div><div class="ring-choices"><strong>Preview a layout</strong>
+      <button class="button compact" data-caction="triangle">3-mirror ring</button>
+      <button class="button compact" data-caction="bowtie">4-mirror bow tie</button></div>
+      <p class="help">The target wavelength drives the two-axis Gaussian ABCD calculation and material dispersion.
       ${model.trip === 'ring' ? 'Include the return leg in the ring perimeter.' : 'The start mirror stays at 0 mm. Moving the end mirror sets the one-way length.'}</p>
       ${model.trip === 'standing' ? ['start', 'end']
         .filter((role) => !model.elements.some((o) => o.role === role))
@@ -284,7 +310,10 @@ export function createCavityView(root) {
       ${field('T waist radius', 'target-T', target.T, 'µm')}${field('S waist radius', 'target-S', target.S, 'µm')}${field('Radius tolerance', 'target-dw', target.dw, 'µm')}</div>
       <p class="help">Leave an axis blank to fit only the other. Both axes must be stable.</p>
       ${model.trip === 'standing' ? `<button class="button" data-caction="design">Calculate end mirrors</button>
-      <p class="help">Keep positions fixed. Preview spherical or plane mirrors at both ends to match the requested waist.</p>` : ''}
+      <p class="help">Keep positions fixed. Preview spherical or plane mirrors at both ends to match the requested waist.</p>` :
+        `<button class="button" data-caction="design">Calculate ring mirrors</button>
+        <label class="display-option"><input type="checkbox" data-keep-planes ${target.keepPlanes ? 'checked' : ''}>Keep plane mirrors flat</label>
+        <p class="help">Keep all positions and angles fixed. Try spherical or plane replacements on up to four mirrors. Target position follows the unfolded circuit from zero.</p>`}
       <p class="help">For position fitting, check movable optics and set their travel bounds in mm.</p>
       ${model.elements
         .map((o, i) => {
@@ -430,7 +459,8 @@ export function createCavityView(root) {
     const { cfield: k, cselect: s, move } = el.dataset;
     const v = el.valueAsNumber,
       e = model.elements[selected];
-    if (k?.startsWith('target-')) target[k.slice(7)] = Number.isFinite(v) ? v : null;
+    if (el.dataset.keepPlanes !== undefined) target.keepPlanes = el.checked;
+    else if (k?.startsWith('target-')) target[k.slice(7)] = Number.isFinite(v) ? v : null;
     else if (k?.startsWith('min-') || k?.startsWith('max-')) {
       const [key, index] = k.split('-');
       travel.get(+index)[key] = Number.isFinite(v) ? v : null;
@@ -519,11 +549,15 @@ export function createCavityView(root) {
       invalid.reportValidity();
       return;
     }
-    if (['stable', 'design', 'reference', 'rotate'].includes(action)) {
-      reference = action === 'reference';
+    if (['stable', 'design', 'reference', 'rotate', 'triangle', 'bowtie'].includes(action)) {
+      const preset = action === 'triangle' || action === 'bowtie';
+      reference = preset || action === 'reference';
       proposal = null;
       try {
-        if (reference) {
+        if (preset) {
+          proposal = ringPreset(model, action);
+          guidance = `Replace all optics with a ${action === 'triangle' ? 'triangular ring' : 'crossed bow tie'} · ${fmt(proposal.length)} mm perimeter. Keep wavelength and launch waist.`;
+        } else if (reference) {
           proposal = referenceCavity(model);
           guidance = proposal ? 'Replace all optics with an empty-air reference cavity. Length and wavelength stay fixed.'
             : 'Use a finite physical cavity length and wavelength.';
@@ -534,13 +568,15 @@ export function createCavityView(root) {
             : 'No repair found. Correct the path above or preview a separate reference cavity.';
         } else if (action === 'rotate') {
           proposal = designWithPlateRotation(model, target);
-          guidance = proposal ? 'Rotate the indicated plate by 90° and replace the end mirrors. Check polarization and alignment.'
+          guidance = proposal ? 'Rotate the indicated plate by 90° and change mirror curvatures. Check polarization and alignment.'
             : 'No match found by rotating a single plate.';
         } else {
           proposal = designMirrors(model, target);
-          guidance = proposal ? 'Calculated end mirrors' : target.z > model.length
+          guidance = proposal ? (model.trip === 'ring' ? 'Calculated ring mirrors' : 'Calculated end mirrors') : target.z > model.length
             ? 'Choose a waist position inside the cavity.'
-            : 'No calculated pair passed both stability and waist checks. Try one axis, a different radius or moving optics to compensate for astigmatism.';
+            : model.trip === 'ring' && target.keepPlanes
+              ? 'No match found with plane mirrors fixed. Allow curved folds or change the target.'
+            : 'No calculated design passed both stability and waist checks. Try one axis, a different radius or moving optics to compensate for astigmatism.';
         }
       } catch (err) {
         guidance = err.message;
@@ -559,9 +595,13 @@ export function createCavityView(root) {
       return;
     }
     if (action === 'apply' && proposal) {
-      previous = { model, selected, mapIndex };
+      previous = { model, selected, mapIndex, bounds: new Map(travel), mapMin, mapMax };
       model = proposal;
-      if (reference) selected = mapIndex = 0;
+      if (reference) {
+        travel.clear();
+        selected = mapIndex = mapMin = 0;
+        mapMax = model.length;
+      }
       proposal = null;
       guidance = 'Design applied.';
       notice = '';
@@ -569,6 +609,11 @@ export function createCavityView(root) {
       return;
     }
     if (action === 'undo' && previous) {
+      if (previous.bounds) {
+        travel.clear();
+        previous.bounds.forEach((value, i) => travel.set(i, value));
+        ({ mapMin, mapMax } = previous);
+      }
       ({ model, selected, mapIndex } = previous);
       clearDesign();
       render();
