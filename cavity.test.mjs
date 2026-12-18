@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultCavity, cavityOptic, solveCavity, fitCavity, readCavity, moveOptics, cavityPlate, designMirrors, designWithPlateRotation, suggestStability, referenceCavity, ringPreset } from './cavity.mjs';
+import { defaultCavity, cavityOptic, solveCavity, fitCavity, readCavity, moveOptics, cavityPlate, designMirrors, designWithPlateRotation, suggestStability, referenceCavity, ringPreset, returnLeg, suggestSpacing } from './cavity.mjs';
 
 function close(a, b, tolerance = 1e-8) {
   assert.ok(Math.abs(a - b) < tolerance, `${a} vs ${b}`);
@@ -474,4 +474,41 @@ test('custom rings with five, six and eight mirrors solve independently of array
     assert.deepEqual(trial.elements.map((e) => e.z), elements.map((e) => e.z));
     assert.ok(axes.T.waists.some((w) => Math.abs(w.z - 50) <= 1 && Math.abs(w.w - 200) <= 2));
   }
+});
+
+test('return leg wraps at the bench origin and ignores intervening transmitting optics', () => {
+  const ring = ringPreset(defaultCavity(), 'bowtie');
+  const leg = returnLeg(ring);
+  close(leg.length, Math.hypot(200, 60));
+  close(leg.midpoint, ring.length - leg.length / 2);
+  assert.deepEqual(leg.spans, [[ring.elements[3].z, ring.length]]);
+  assert.equal(returnLeg(defaultCavity()), null);
+  ring.elements.reverse();
+  ring.elements.forEach((e) => e.z += 150);
+  ring.elements.push(cavityOptic('lens', 10));
+  const split = returnLeg(ring);
+  assert.deepEqual(split.spans, [[ring.elements[0].z, ring.length], [0, 150]]);
+  close(split.midpoint, 150 - leg.length / 2);
+  close(split.length, leg.length);
+  assert.equal(split.first, 3);
+  assert.equal(split.last, 0);
+});
+
+test('spacing alternatives meet the specified absolute waist and preserve plane folds', () => {
+  for (const kind of ['standing', 'triangle', 'bowtie']) {
+    const model = kind === 'standing' ? defaultCavity() : ringPreset(defaultCavity(), kind);
+    const target = { z: 100, T: kind === 'standing' ? 100 : 200, dz: 1, dw: 2, keepPlanes: true };
+    const before = structuredClone(model);
+    assert.equal(designMirrors(model, target), null);
+    const candidate = suggestSpacing(model, target);
+    const axes = checkDesign(candidate);
+    assert.ok(axes.T.waists.some(w => Math.abs(w.z - target.z) <= 1 && Math.abs(w.w - target.T) <= 2));
+    assert.notEqual(candidate.length, model.length);
+    assert.deepEqual(model, before);
+    for (const [i, e] of model.elements.entries()) {
+      if (e.type === 'flat') assert.equal(candidate.elements[i].type, 'flat');
+      close(candidate.elements[i].z / candidate.length, e.z / model.length);
+    }
+  }
+  assert.equal(suggestSpacing(defaultCavity(), { T: 200, S: 500, z: 100, dz: 0.001, dw: 0.001 }), null);
 });

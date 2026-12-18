@@ -782,3 +782,75 @@ export function designWithPlateRotation(model, target) {
   }
   return null;
 }
+
+// A circuit can start inside the return leg. Keep both pieces in bench
+// coordinates so the displayed seam never adds a second reflection.
+export function returnLeg(model) {
+  if (model.trip !== 'ring') return null;
+  const folds = cavityStations(model).filter(({ o }) => isCavityMirror(o));
+  if (folds.length < 3) return null;
+  const first = folds[0], last = folds.at(-1);
+  if (first.o.z < 0 || last.o.z >= model.length) return null;
+  const length = model.length - last.o.z + first.o.z;
+  return {
+    first: first.i, last: last.i, length,
+    midpoint: (last.o.z + length / 2) % model.length,
+    spans: [[last.o.z, model.length], [0, first.o.z]].filter(([a,b]) => b > a),
+  };
+}
+
+// A design alternative, separate from a bounded fit. Scale all stations
+// together to preserve the fold angles. Keep the requested waist in absolute
+// bench coordinates, and keep lens powers and material thicknesses fixed.
+export function suggestSpacing(model, target) {
+  const score = waistScore(target);
+  const mirrors = model.elements.filter(isCavityMirror);
+  const ring = model.trip === 'ring';
+  if (ring && (mirrors.length < 3 || mirrors.length > 12)) return null;
+  let best = null, quality = 0;
+  function consider(trial, scale) {
+    if (!trial) return;
+    const result = designSolve(trial);
+    const stability = margin(result);
+    if (!(stability > 0 && score(result) <= 1)) return;
+    const value = stability / (1 + 3 * Math.abs(Math.log(scale)));
+    if (value > quality) {
+      best = trial;
+      quality = value;
+    }
+  }
+  const scales = new Set([1]);
+  for (let i = 1; i <= 64; i++) {
+    scales.add(2 ** (i/20));
+    scales.add(2 ** (-i/20));
+  }
+  if (target.z > 0) scales.add(2 * target.z / model.length);
+  for (const scale of scales) {
+    const length = model.length * scale;
+    if (!Number.isFinite(length) || length < target.z || !(length > 0)) continue;
+    const trial = { ...model, length, elements: model.elements.map((e) => ({ ...e, z: e.z * scale })) };
+    if (model.layout) trial.layout = model.layout.map(({ x, y }) => ({ x: x * scale, y: y * scale }));
+    if (designSolve(trial).error) continue;
+    consider(trial, scale);
+    if (!ring) {
+      consider(designMirrors(trial, target), scale);
+      continue;
+    }
+    // Try two focusing mirrors only. Leave existing flat folds untouched
+    // when locked, otherwise allow the pair surrounding the target.
+    const folds = cavityStations(trial).filter(({ o }) => isCavityMirror(o));
+    const next = folds.findIndex(({ o }) => o.z > target.z);
+    const right = next < 0 ? 0 : next;
+    const pairs = [folds.filter(({ o }) => o.type !== 'flat')];
+    if (!target.keepPlanes) pairs.push([folds.at(right-1), folds[right]]);
+    for (const pair of pairs) {
+      if (pair.length !== 2) continue;
+      const elements = trial.elements.map((e, i) => !isCavityMirror(e) ? e :
+        { ...e, type: pair.some((f) => f.i === i) ? 'mirror' : 'flat' });
+      const design = designMirrors({ ...trial, elements }, { ...target, keepPlanes: true });
+      if (design && pair.every(({ i }) => design.elements[i].type === 'mirror' && design.elements[i].radius > 0))
+        consider(design, scale);
+    }
+  }
+  return best;
+}

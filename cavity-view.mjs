@@ -1,7 +1,9 @@
-import { openLayout } from './cavity-layout.mjs';
+import { openLayout, startLayout, reflectAt } from './cavity-layout.mjs';
 import {
   cavityTypes,
   cavityStations,
+  returnLeg,
+  suggestSpacing,
   opticName,
   cavityOptic,
   defaultCavity,
@@ -91,10 +93,11 @@ export function createCavityView(root) {
     probeZ = 100,
     mapMin = 100,
     mapMax = 600,
+    page = 'bench',
     view = 'w',
     notice = '';
   const travel = new Map();
-  const target = { z: 100, T: 200, S: null, dz: 1, dw: 2 };
+  const target = { z: 100, T: 200, S: null, dz: 1, dw: 2, keepPlanes: true };
   const get = (id) => root.querySelector('#' + id);
   let solution, proposal, previous, guidance = '', reference = false;
   const variables = () => [...travel].map(([index, bounds]) => ({ index, ...bounds }));
@@ -103,6 +106,38 @@ export function createCavityView(root) {
     reference = false;
     proposal = previous = null;
     guidance = notice = '';
+  }
+
+  function targetLocation(layout) {
+    if (target.z > layout.length) return 'outside the path';
+    const rows = cavityStations(layout);
+    const plate = rows.find(({o}) => isCavityPlate(o) && target.z >= o.z &&
+      target.z <= o.z + cavityPlate(o, layout.wavelength).length);
+    if (plate) return `inside optic ${plate.i+1}`;
+    const before = rows.filter(({o}) => o.z <= target.z).at(-1) ?? rows.at(-1);
+    const after = rows.find(({o}) => o.z >= target.z) ?? rows[0];
+    if (!before || !after) return 'in air';
+    return before.i === after.i ? `at optic ${before.i+1}` : `between optics ${before.i+1} and ${after.i+1}`;
+  }
+
+  function focusHint() {
+    const axis = target.T != null ? 'T' : 'S';
+    const radius = target[axis];
+    if (!(radius > 0)) return 'Enter a positive waist radius on at least one axis.';
+    const zr = Math.PI * radius ** 2 / model.wavelength;
+    const base = `At ${fmt(model.wavelength)} nm, a ${fmt(radius)} µm ${axis} waist in air has a Rayleigh range of ${fmt(zr)} mm. `;
+    if (model.trip === 'ring') return base +
+      'Start with two concave mirrors and flat folds. The full return distance and incidence angles affect both axes. If the fit misses, try different spacing or allow curved folds.';
+    const ends = model.elements.filter((e) => e.role);
+    if (model.elements.length !== 2 || ends.length !== 2 || ends.some((e) => e.angle || !['mirror','flat'].includes(e.type)))
+      return base + 'Spacing and curvature set the focus. Lenses, crystals and tilted mirrors can shift the two waists apart.';
+    const g = ends.reduce((v,e) => v * (e.type === 'flat' ? 1 : 1 - model.length / e.radius), 1);
+    const equal = ends.every((e) => e.type === 'mirror' && e.radius === ends[0].radius && e.radius > 0);
+    const range = equal ? `For this equal pair use L below ${fmt(2*ends[0].radius)} mm, avoiding the degenerate confocal point at ${fmt(ends[0].radius)} mm. ` : '';
+    return base + range + `Current g₁g₂ = ${fmt(g)}. ` + (g > 0 && g < 1 ?
+      'A stable cavity may still miss the requested waist.' :
+      'This spacing and curvature do not give a unique stable mode. Change the spacing or mirror radii.') +
+      ' For a waist a distance d from a mirror, its required radius is d + zR²/d. At the waist use a flat mirror.';
   }
 
   function showDesign() {
@@ -126,6 +161,13 @@ export function createCavityView(root) {
         if (e.type === 'lens' && old?.focal !== e.focal) edits.push('f = ' + fmt(e.focal) + ' mm');
         return edits.length ? [`${i+1} · ${edits.join(', ')}`] : [];
       });
+      if (proposal.length !== model.length) {
+        changes.unshift(`${proposal.trip === 'ring' ? 'Perimeter' : 'One-way length'} = ${fmt(proposal.length)} mm`);
+        const rows = cavityStations(proposal);
+        for (const row of rows) {
+          if (row.spacing != null) changes.push(`Optic ${row.from+1} → ${row.i+1} · ${fmt(row.spacing)} mm`);
+        }
+      }
       const waists = axes.map((a) => a + ' ' + (result.axes[a].waists.map((w) =>
         fmt(w.w) + ' µm at ' + fmt(w.z) + ' mm').join(', ') || 'no waist on path'));
       message = `<strong>${guidance}</strong>${foldDiagram(proposal)}<br>${changes.join('<br>') || 'Current settings already match.'}
@@ -142,7 +184,7 @@ export function createCavityView(root) {
         message += '<div>' + action('reference', 'Preview stable replacement') + '</div>';
       if (previous) message += '<div>' + action('undo', 'Undo design') + '</div>';
     }
-    get('c-design').innerHTML = (proposal ? '' : foldDiagram(model)) + message;
+    get('c-design').innerHTML = (proposal || page !== 'bench' ? '' : foldDiagram(model)) + message;
   }
 
   function largestGap() {
@@ -181,7 +223,7 @@ export function createCavityView(root) {
     },
   });
   const observer = new ResizeObserver(() => {
-    if (solution && bench.svg.clientWidth) bench.draw(model, solution, selected, travel);
+    if (solution && bench.svg.clientWidth) bench.draw(model, solution, selected, travel, page === 'waist' ? target.z : null);
   });
   observer.observe(bench.svg);
 
@@ -328,13 +370,17 @@ export function createCavityView(root) {
   function fitFields() {
     return `<div class="field-grid">${field('Target bench position', 'target-z', target.z, 'mm')}${field('Position tolerance', 'target-dz', target.dz, 'mm')}
       ${field('T waist radius', 'target-T', target.T, 'µm')}${field('S waist radius', 'target-S', target.S, 'µm')}${field('Radius tolerance', 'target-dw', target.dw, 'µm')}</div>
-      <p class="help">Leave an axis blank to fit only the other. Both axes must be stable.</p>
+      <p class="help">The dashed line marks the target. Leave one axis blank to fit only the other.</p>
+      <p class="help" id="c-hint"></p>
       ${model.trip === 'standing' ? `<button class="button" data-caction="design">Calculate end mirrors</button>
       <p class="help">Keep positions fixed. Preview spherical or plane mirrors at both ends to match the requested waist.</p>` :
         `<button class="button" data-caction="design">Calculate ring mirrors</button>
         <label class="display-option"><input type="checkbox" data-keep-planes ${target.keepPlanes ? 'checked' : ''}>Keep plane mirrors flat</label>
         <p class="help">Keep all positions and angles fixed. Try spherical or plane replacements on up to four mirrors. Target position follows the unfolded circuit from zero.</p>`}
-      <p class="help">For position fitting, check movable optics and set their travel bounds in mm.</p>
+      <button class="button" data-caction="spacing">Suggest mirrors and spacing</button>
+      <p class="help">Preview a redesign at the requested z. This can change the entire layout and ignores travel limits.</p>
+      <strong>Fit with existing optics</strong>
+      <p class="help">Check movable optics and set travel bounds in mm.</p>
       ${model.elements
         .map((o, i) => {
           const fixed = o.role === 'start';
@@ -365,14 +411,19 @@ export function createCavityView(root) {
     selected = index;
     get('c-editor').innerHTML = editor();
     get('c-optics-list').innerHTML = opticsList();
-    if (solution) bench.draw(model, solution, selected, travel);
+    if (solution) bench.draw(model, solution, selected, travel, page === 'waist' ? target.z : null);
   }
 
   function output(updateMap = true) {
     const result = solveCavity(model, true, probeZ, { benchOnly: true });
     solution = result;
     showDesign();
-    bench.draw(model, result, selected, travel);
+    bench.draw(model, result, selected, travel, page === 'waist' ? target.z : null);
+    const leg = returnLeg(model);
+    get('c-return').hidden = !leg;
+    get('c-return').innerHTML = leg ? `<span>Return · optic ${leg.last+1} → ${leg.first+1} · ${fmt(leg.length)} mm</span>
+      <button class="button compact" data-caction="midpoint">Target midpoint</button>` : '';
+    get('c-hint').textContent = focusHint();
     get('c-optics-list').innerHTML = opticsList();
     get('c-wavelength').textContent = `${fmt(model.wavelength)} nm`;
     const unstable = axes.filter((a) => !result.axes[a].stable);
@@ -418,7 +469,7 @@ export function createCavityView(root) {
         return `<div><strong>${a} · ${r.stable ? 'Cavity' : 'Preview'} waists (${r.waists.length})</strong><p class="help">${r.waists.length ? r.waists.map((w) => `${fmt(w.w)} µm at ${fmt(w.z)} mm · n = ${fmt(w.n)}`).join('<br>') : 'No waist along this path.'}</p></div>`;
       })
       .join('');
-    if (!updateMap) return;
+    if (!updateMap || page !== 'stability') return;
     const sweep = [[], []];
     if (mapMax > mapMin && model.elements[mapIndex])
       for (let i = 0; i <= 120; i++) {
@@ -450,14 +501,18 @@ export function createCavityView(root) {
       .join('   ·   ');
   }
   function render() {
-    root.innerHTML = `<div class="cavity-settings">${panel('Cavity settings', settings())}</div>
+    const pages = { bench: 'Bench', waist: 'Waist fit', beam: 'Propagation', stability: 'Stability' };
+    root.dataset.page = page;
+    root.innerHTML = `<nav class="c-pages" aria-label="Cavity tools">${Object.entries(pages).map(([id,title]) =>
+      `<button class="button compact" data-page="${id}" aria-pressed="${page === id}">${title}</button>`).join('')}</nav>
+      <div class="cavity-settings" ${page !== 'bench' ? 'hidden' : ''}>${panel('Cavity settings', settings())}</div>
       <div class="main-column">
       <section class="panel cavity-bench-panel"><div class="panel-header"><h2>Optical bench</h2><strong id="c-wavelength"></strong><button class="button compact primary" data-caction="layout">2D layout</button></div>
-        <div id="c-bench"></div><div class="cavity-bench-caption"><span>Unfolded path (mm)</span><span>Drag an optic to move it</span></div><div class="fit-status" id="c-design" role="status"></div></section>
-      <section class="panel cavity-list-panel"><div class="panel-header"><h2>Optical elements</h2><div><button class="button compact" data-caction="mirror">Add plane mirror</button> <button class="button primary compact" type="button" data-caction="add">${icon('plus', 14)} Add optic</button></div></div><div class="optic-list" id="c-optics-list"></div></section>
-      ${panel('Beam propagation', `<p class="help">${model.trip === 'standing' ? 'Outward pass along the bench. Stability uses the full round trip.' : 'One circuit along the unfolded ring.'}</p>` + select('Plot', 'view', option('w', 'Beam radius', view) + option('curvature', 'Wavefront curvature', view)) + '<div id="c-propagation"></div><div id="c-materials"></div>' + field('Inspect bench position', 'probeZ', probeZ, 'mm') + '<p class="help" id="c-probe-result"></p>')}
+        <div id="c-bench"></div><div class="cavity-bench-caption"><span>Unfolded path (mm)</span><span>Drag an optic to move it</span></div><div id="c-return"></div><div class="fit-status" id="c-design" role="status"></div></section>
+      <section class="panel cavity-list-panel" ${page === 'bench' ? '' : 'hidden'}><div class="panel-header"><h2>Optical elements</h2><div><button class="button compact" data-caction="mirror">Add plane mirror</button> <button class="button primary compact" type="button" data-caction="add">${icon('plus', 14)} Add optic</button></div></div><div class="optic-list" id="c-optics-list"></div></section>
+      <div class="fields" ${page === 'beam' ? '' : 'hidden'}>${panel('Beam propagation', `<p class="help">${model.trip === 'standing' ? 'Outward pass along the bench. Stability uses the full round trip.' : 'One circuit along the unfolded ring.'}</p>` + select('Plot', 'view', option('w', 'Beam radius', view) + option('curvature', 'Wavefront curvature', view)) + '<div id="c-propagation"></div><div id="c-materials"></div>' + field('Inspect bench position', 'probeZ', probeZ, 'mm') + '<p class="help" id="c-probe-result"></p>')}
       ${panel('Waists along the path', '<div id="c-waists" class="fields"></div>')}
-      ${panel(
+      </div><div ${page === 'stability' ? '' : 'hidden'}>${panel(
         'Stability map',
         select(
           'Scanned optic',
@@ -468,8 +523,8 @@ export function createCavityView(root) {
           field('Scan from', 'mapMin', mapMin, 'mm') +
           field('Scan to', 'mapMax', mapMax, 'mm') +
           '</div><div id="c-map"></div><strong id="c-trace"></strong><p class="help">Both curves must lie strictly inside the shaded band (−1 to +1). Gaps indicate an invalid layout.</p>',
-      )}</div>
-      <div class="main-column cavity-inspector"><div class="cavity-editor-panel">${panel('Element inspector', '<div id="c-editor" class="fields">' + editor() + '</div>')}</div>${panel('Cavity waist fit', fitFields())}</div>`;
+      )}</div></div>
+      <div class="main-column cavity-inspector" ${['bench','waist'].includes(page) ? '' : 'hidden'}><div class="cavity-editor-panel" ${page === 'bench' ? '' : 'hidden'}>${panel('Element inspector', '<div id="c-editor" class="fields">' + editor() + '</div>')}</div><div ${page === 'waist' ? '' : 'hidden'}>${panel('Cavity waist fit', fitFields())}</div></div>`;
     get('c-bench').append(bench.svg);
     updatePositionFields();
     get('c-fit-result').textContent = notice;
@@ -549,7 +604,12 @@ export function createCavityView(root) {
       return;
     }
     get('c-fit-result').textContent = '';
-    if (k.startsWith('target-') || k.startsWith('min-') || k.startsWith('max-')) return;
+    if (k.startsWith('target-')) {
+      get('c-hint').textContent = focusHint();
+      bench.draw(model, solution, selected, travel, target.z);
+      return;
+    }
+    if (k.startsWith('min-') || k.startsWith('max-')) return;
     updatePositionFields();
     output();
   });
@@ -562,10 +622,22 @@ export function createCavityView(root) {
       get('c-optics-list').querySelector(`[data-coptic="${index}"]`)?.focus({ preventScroll: true });
       return;
     }
+    if (button?.dataset.page) {
+      page = button.dataset.page;
+      render();
+      return;
+    }
     const action = button?.dataset.caction;
+    if (action === 'midpoint') {
+      target.z = returnLeg(model).midpoint;
+      page = 'waist';
+      clearDesign();
+      render();
+      return;
+    }
     if (!action) return;
     const invalid = root.querySelector('input:invalid');
-    if (['fit', 'stable', 'apply', 'design', 'rotate', 'layout'].includes(action) && invalid) {
+    if (['fit', 'spacing', 'stable', 'apply', 'design', 'rotate', 'layout'].includes(action) && invalid) {
       invalid.reportValidity();
       return;
     }
@@ -587,7 +659,7 @@ export function createCavityView(root) {
       }
       return;
     }
-    if (['stable', 'design', 'reference', 'rotate', 'triangle', 'bowtie'].includes(action)) {
+    if (['spacing', 'stable', 'design', 'reference', 'rotate', 'triangle', 'bowtie'].includes(action)) {
       const preset = action === 'triangle' || action === 'bowtie';
       reference = preset || action === 'reference';
       proposal = null;
@@ -604,6 +676,19 @@ export function createCavityView(root) {
           guidance = proposal ? 'Suggested stable design' : travel.size
             ? 'No stable sample found. Widen travel or uncheck all optics to allow curvature changes.'
             : 'No repair found. Correct the path above or preview a separate reference cavity.';
+        } else if (action === 'spacing') {
+          proposal = suggestSpacing(model, target);
+          if (proposal && !model.layout && model.trip === 'ring' && proposal.length !== model.length) {
+            const scale = proposal.length / model.length;
+            try {
+              const points = startLayout(model);
+              const folds = cavityStations(model).filter(({o}) => isCavityMirror(o));
+              if (folds.every(({o}, i) => Math.abs(reflectAt(points, i, true).angle - Math.abs(o.angle)) < 1e-6))
+                proposal.layout = points.map(({x,y}) => ({ x: x*scale, y: y*scale }));
+            } catch { /* An unfolded prescription may have no physical polygon. */ }
+          }
+          guidance = proposal ? `Verified redesign · Target z = ${fmt(target.z)} mm ${targetLocation(proposal)}. ${targetLocation(proposal) !== targetLocation(model) ? 'Originally ' + targetLocation(model) + '. ' : ''}Travel limits are not applied.`
+            : 'No verified spacing found. Try fitting one axis, changing the target position, or allowing curved folds.';
         } else if (action === 'rotate') {
           proposal = designWithPlateRotation(model, target);
           guidance = proposal ? 'Rotate the indicated plate by 90° and change mirror curvatures. Check polarization and alignment.'
@@ -613,13 +698,15 @@ export function createCavityView(root) {
           guidance = proposal ? (model.trip === 'ring' ? 'Calculated ring mirrors' : 'Calculated end mirrors') : target.z > model.length
             ? 'Choose a waist position inside the cavity.'
             : model.trip === 'ring' && target.keepPlanes
-              ? 'No match found with plane mirrors fixed. Allow curved folds or change the target.'
+              ? 'No match found at fixed spacing with plane folds. Try Suggest mirrors and spacing, or uncheck Keep plane mirrors flat.'
             : 'No calculated design passed both stability and waist checks. Try one axis, a different radius or moving optics to compensate for astigmatism.';
         }
       } catch (err) {
         guidance = err.message;
       }
       showDesign();
+      if (action === 'design' && !proposal && !solution.error && target.z != null && target.z >= 0)
+        get('c-design').insertAdjacentHTML('beforeend', '<div><button class="button compact" data-caction="spacing">Suggest mirrors and spacing</button></div>');
       if (action === 'design' && !proposal && !solution.error && target.z <= model.length &&
           model.elements.some(isCavityPlate))
         get('c-design').insertAdjacentHTML('beforeend', '<div><button class="button compact" data-caction="rotate">Try rotating a plate by 90°</button></div>');
@@ -634,14 +721,15 @@ export function createCavityView(root) {
     }
     if (action === 'apply' && proposal) {
       previous = { model, selected, mapIndex, bounds: new Map(travel), mapMin, mapMax };
+      const resized = proposal.length !== model.length;
       model = proposal;
-      if (reference) {
+      if (reference || resized) {
         travel.clear();
         selected = mapIndex = mapMin = 0;
         mapMax = model.length;
       }
       proposal = null;
-      guidance = 'Design applied.';
+      guidance = resized ? 'Design applied. Travel bounds cleared for the new path.' : 'Design applied.';
       notice = '';
       render();
       return;
@@ -686,7 +774,7 @@ export function createCavityView(root) {
           model = fit;
           notice = 'Waist fit applied to the cavity prescription.';
         } else
-          notice = 'No stable cavity waist meeting the specified tolerances was found within these travel bounds.';
+          notice = 'No match within these travel limits. Try Suggest mirrors and spacing for a redesign, or widen the travel bounds.';
       } catch (err) {
         notice = err.message;
       }
@@ -697,6 +785,7 @@ export function createCavityView(root) {
     render,
     model: () => model,
     load(raw) {
+      page = 'bench';
       model = readCavity(raw);
       selected = 0;
       mapIndex = Math.max(0, model.elements.length - 1);

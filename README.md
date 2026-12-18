@@ -60,7 +60,11 @@ This is a coplanar center-to-center model. Each normal bisects directions to adj
 
 ### Waist and stability controls
 
-For a ring, choose **Calculate ring mirrors** under **Cavity waist fit**. Enter the waist position along one circuit from zero. The solver propagates from that waist around both sides of each mirror pair, solves for the required powers and checks the full round-trip eigenmode on both axes. It can try an additional curved fold or a matched return pair in a four-mirror ring. Positions and incidence angles stay fixed. Select **Keep plane mirrors flat** to restrict waist design to existing focusing mirrors. A failed search does not rule out a solution with different leg lengths or mirror powers.
+Use **Bench** for the layout, **Waist fit** for design, **Propagation** for beam plots and waists, and **Stability** for the position scan. The shaded part of the unfolded ring connects the last mirror back to the first. If the origin lies within that leg it spans both ends of the plot. **Target midpoint** places the waist target halfway along that leg, including any intervening materials.
+
+**Suggest mirrors and spacing** previews a separate redesign outside the travel limits. It samples uniform changes to optical positions and path length while keeping thicknesses, angles and the absolute waist coordinate fixed. For rings with up to 12 mirrors it tries the existing optics and pairs of concave mirrors with plane folds. Check the preview for a changed target leg or medium before applying. Every proposal must pass both round-trip stability tests and the requested waist tolerances. An unsuccessful search is inconclusive.
+
+For a ring, choose **Calculate ring mirrors** under **Cavity waist fit**. Enter the waist position along one circuit from zero. The solver propagates from that waist around both sides of each mirror pair, solves for the required powers and checks the full round-trip eigenmode on both axes. It can try an additional curved fold or a matched return pair in a four-mirror ring. Positions and incidence angles stay fixed. **Keep plane mirrors flat** is on by default. Clear it to allow replacement of plane folds. A failed search does not rule out a solution with different leg lengths or mirror powers.
 
 At 1064 nm, set both waist radii to 200 µm at 100 mm with tolerances of 2 µm and 1 mm. In the bow tie, allowing curved return folds yields two radii near 365.65 mm and two near 545.07 mm. For a two-curved-mirror example, keep the planes flat and request a 50 µm T waist with S blank.
 

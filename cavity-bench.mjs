@@ -1,4 +1,4 @@
-import { cavityPlate, opticName, isCavityPlate, isCavityMirror } from './cavity.mjs';
+import { returnLeg, cavityPlate, opticName, isCavityPlate, isCavityMirror } from './cavity.mjs';
 
 const fmt = (value) => String(Number(value.toPrecision(5)));
 const axisY = 76;
@@ -12,7 +12,7 @@ export function createCavityBench({ onSelect, onMove, onMoveEnd }) {
   let layout;
   let drag;
 
-  function draw(model, result, selected, travel) {
+  function draw(model, result, selected, travel, targetZ = null) {
     const focused = svg.contains(document.activeElement) ? document.activeElement.dataset.cbench : null;
     const elements = model.elements.map((optic, index) => {
       const plate = isCavityPlate(optic) ? cavityPlate(optic, model.wavelength) : null;
@@ -52,6 +52,15 @@ export function createCavityBench({ onSelect, onMove, onMoveEnd }) {
       })
       .join('');
 
+    const leg = returnLeg(model);
+    const returnBand = leg ? leg.spans.map(([a, b]) =>
+      `<rect class="return-band" x="${x(a)}" y="46" width="${x(b)-x(a)}" height="62" rx="3">
+        <title>Return from optic ${leg.last+1} to ${leg.first+1} · ${fmt(leg.length)} mm</title></rect>`
+    ).join('') + `<g class="return-end" transform="translate(${x(model.length)},0)">
+        <path d="M0 49V103"/><text y="38">${model.elements[leg.first].z === 0 ? '↻ '+(leg.first+1) : '↻ 0'}</text>
+      </g>` : '';
+    const targetLine = Number.isFinite(targetZ) && targetZ >= 0 && targetZ <= model.length
+      ? `<path class="waist-target" d="M${x(targetZ)} 21V113"><title>Waist target · ${fmt(targetZ)} mm</title></path>` : '';
     svg.innerHTML = `
       ${labels
         .map((f) => {
@@ -60,7 +69,7 @@ export function createCavityBench({ onSelect, onMove, onMoveEnd }) {
         })
         .join('')}
       <path class="cavity-bench-axis" d="M${x(0)} ${axisY}H${x(model.length)}"/>
-      ${envelopes}
+      ${returnBand}${envelopes}${targetLine}
       ${elements
         .map(({ optic, index, plate, end }) => {
           const position = x(optic.z);

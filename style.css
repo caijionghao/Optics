@@ -506,3 +506,17 @@ dialog .panel-header { border-bottom: 1px solid var(--line); }
   .xy-inputs .field-box :is(input, select) { font-size: 16px; }
   .xy-canvas { height: 32dvh; min-height: 235px; }
 }
+.c-pages { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 5px; order: -5; }
+.c-pages button[aria-pressed="true"] { color: var(--primary-text); background: var(--accent); }
+#cavity-design:is([data-page="beam"], [data-page="stability"]) { grid-template-columns: minmax(0, 1fr); }
+#cavity-design:is([data-page="beam"], [data-page="stability"]) .main-column { display: grid; }
+#c-return { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px; align-items: center; padding: 8px 12px; color: var(--accent-strong); font-size: 13px; }
+.return-band { fill: var(--accent); opacity: .14; }
+.return-end { stroke: var(--accent); stroke-width: 2; stroke-dasharray: 4 2; }
+.return-end text { fill: var(--accent-strong); stroke: none; font-weight: bold; }
+.waist-target { stroke: var(--violet); stroke-width: 2; stroke-dasharray: 3 3; }
+#c-hint { line-height: 1.5; background: var(--field-bg); border-radius: 6px; padding: 8px; }
+@media (max-width: 720px) {
+  .c-pages { display: grid; grid-template-columns: auto auto auto auto; }
+  .c-pages .button { padding-inline: 3px; min-height: 38px; }
+}
