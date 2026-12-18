@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultCavity, cavityOptic, solveCavity, fitCavity, readCavity, moveOptics, cavityPlate } from './cavity.mjs';
+import { defaultCavity, cavityOptic, solveCavity, fitCavity, readCavity, moveOptics, cavityPlate, designMirrors, designWithPlateRotation, suggestStability, referenceCavity } from './cavity.mjs';
 
 function close(a, b, tolerance = 1e-8) {
   assert.ok(Math.abs(a - b) < tolerance, `${a} vs ${b}`);
@@ -285,5 +285,124 @@ test('interior plane and spherical mirrors have zero and thin-lens power on both
   for (const axis of ['T', 'S']) {
     close(plane.axes[axis].trace, bare.axes[axis].trace);
     assert.deepEqual(curved.axes[axis], lens.axes[axis]);
+  }
+});
+
+function checkDesign(model) {
+  assert.ok(model);
+  assert.deepEqual(readCavity(JSON.parse(JSON.stringify(model))), model);
+  const result = solveCavity(model, false, NaN, { benchOnly: true });
+  assert.equal(result.error, '');
+  for (const axis of Object.values(result.axes)) {
+    assert.ok(axis.stable);
+    close(axis.start[0], axis.end[0], 1e-6);
+    close(axis.start[1], axis.end[1], 1e-6);
+  }
+  return result.axes;
+}
+
+test('direct mirror design matches an off-centre air waist and a waist on a plane mirror', () => {
+  const model = symmetric();
+  for (const z of [0, 65, 200]) {
+    const target = { z, T: 120, S: 120, dz: 1e-6, dw: 1e-6 };
+    const trial = designMirrors(model, target);
+    const axes = checkDesign(trial);
+    const zr = Math.PI * 120 ** 2 / model.wavelength;
+    for (const e of trial.elements) {
+      const d = Math.abs(e.z - z);
+      if (d) close(e.radius, d + zr * zr / d);
+      else assert.equal(e.type, 'flat');
+    }
+    for (const a of Object.values(axes)) {
+      close(a.waists[0].w, 120);
+      close(a.waists[0].z, z);
+    }
+  }
+});
+
+test('direct design handles crystal magnification and rejects unstable or conflicting targets', () => {
+  const model = defaultCavity();
+  const target = { z: 100, T: 200, dz: 1, dw: 2 };
+  const axes = checkDesign(designMirrors(model, target));
+  close(axes.T.waists[0].w, 200);
+  close(axes.T.waists[0].z, 100);
+  assert.equal(designMirrors(model, { ...target, T: 100 }), null);
+  assert.equal(designMirrors(model, { ...target, S: 200 }), null);
+  assert.equal(designMirrors(model, { ...target, z: 300 }), null);
+  assert.throws(() => designMirrors(model, { ...target, dw: 0 }), /tolerance/);
+  assert.deepEqual(model, defaultCavity());
+});
+
+test('stability search respects bounded travel, including impossible travel', () => {
+  const model = symmetric();
+  model.elements[0].type = 'flat';
+  model.elements[1].radius = 150;
+  const before = structuredClone(model);
+  assert.equal(suggestStability(model, [{ index: 1, min: 160, max: 200 }]), null);
+  const trial = suggestStability(model, [{ index: 1, min: 70, max: 80 }]);
+  checkDesign(trial);
+  assert.ok(trial.length >= 70 && trial.length <= 80);
+  assert.equal(trial.elements[1].radius, 150);
+  assert.deepEqual(model, before);
+});
+
+test('repair missing mirrors, plane cavities and invalid rings, and isolate replacement designs', () => {
+  const empty = { ...defaultCavity(), elements: [] };
+  for (const trip of ['standing', 'ring']) {
+    const model = { ...empty, trip };
+    checkDesign(suggestStability(model));
+    checkDesign(referenceCavity(model));
+    assert.deepEqual(model.elements, []);
+  }
+  const plane = symmetric();
+  for (const e of plane.elements) e.type = 'flat';
+  checkDesign(suggestStability(plane));
+  const invalid = defaultCavity();
+  invalid.elements[1].length = 999;
+  assert.equal(suggestStability(invalid), null);
+  checkDesign(referenceCavity(invalid));
+  assert.equal(invalid.elements[1].length, 999);
+});
+
+test('recover unstable and overlapping layouts across a 750-case standing and ring sweep', () => {
+  const counts = { stable: 0, unstable: 0, invalid: 0 };
+  for (const trip of ['standing', 'ring'])
+    for (const type of ['mirror', 'flat', 'cylinderT', 'cylinderS', 'lens'])
+      for (const z of [15, 45, 95, 135, 180])
+        for (const angle of [0, 45, 75])
+          for (const radius of [-100, 20, 100, 300, 800]) {
+            const model = defaultCavity();
+            if (trip === 'ring') {
+              model.trip = trip;
+              model.length = 300;
+              model.elements = [cavityOptic('mirror', 0), cavityOptic('flat', 100), cavityOptic('flat', 200)];
+            }
+            model.elements.push({ ...cavityOptic(type, z), angle, radius, focal: radius / 2 });
+            const result = solveCavity(model, false);
+            if (result.axes.T.stable && result.axes.S.stable) {
+              counts.stable++;
+              continue;
+            }
+            counts[result.error ? 'invalid' : 'unstable']++;
+            const before = structuredClone(model);
+            const trial = suggestStability(model);
+            checkDesign(trial);
+            assert.equal(trial.elements.length, model.elements.length);
+            assert.deepEqual(model, before);
+          }
+  assert.deepEqual(counts, { stable: 296, unstable: 379, invalid: 75 });
+});
+
+test('rotating one plate can recover a tight waist while keeping the orthogonal mode stable', () => {
+  for (const fold of [false, true]) {
+    const model = defaultCavity();
+    if (fold) model.elements.push(cavityOptic('mirror', 50));
+    for (const T of [50, 100, 150, 200, 250, 300, 350, 400]) {
+      const target = { z: 100, T, dz: 1, dw: 2 };
+      const trial = designMirrors(model, target) ?? designWithPlateRotation(model, target);
+      const axes = checkDesign(trial);
+      assert.ok(axes.T.waists.some((w) => Math.abs(w.w - T) < 1e-6 && Math.abs(w.z - 100) < 1e-6));
+      assert.equal(model.elements[1].plane, 'T');
+    }
   }
 });

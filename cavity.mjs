@@ -351,13 +351,17 @@ export function moveOptics(model, changes) {
   return { ...model, elements, length };
 }
 
-// Search only closed eigenmodes; score both the location and size of each requested waist.
-export function fitCavity(model, variables, target) {
+const designSolve = (model) => solveCavity(model, false, NaN, { benchOnly: true });
+
+function requireTravel(variables) {
   if (
     !variables.length ||
     variables.some((v) => !Number.isFinite(v.min) || !Number.isFinite(v.max) || v.min >= v.max)
   )
     throw Error('Select movable optics and enter increasing travel bounds.');
+}
+
+function waistScore(target) {
   const axes = ['T', 'S'].filter((axis) => target[axis] != null);
   if (
     !axes.length ||
@@ -368,17 +372,8 @@ export function fitCavity(model, variables, target) {
     target.dw <= 0
   )
     throw Error('Enter a bench position, at least one positive waist radius, and positive tolerances.');
-  let best = null,
-    score = Infinity;
-  function evaluate(values) {
-    const trial = moveOptics(
-      model,
-      new Map(variables.map(({ index, min, max }, i) => [index, min + values[i] * (max - min)])),
-    );
-    if (!trial || trial.length <= 0) return Infinity;
-    const solution = solveCavity(trial, false, NaN, { benchOnly: true });
-    if (!solution.axes.T.stable || !solution.axes.S.stable) return Infinity;
-    const loss = Math.max(
+  return (solution) =>
+    Math.max(
       ...axes.map((axis) =>
         Math.min(
           ...solution.axes[axis].waists.map((w) =>
@@ -387,6 +382,72 @@ export function fitCavity(model, variables, target) {
         ),
       ),
     );
+}
+
+// Match the wavefront on both end mirrors by propagating from a real waist
+// through the intervening optics. Q is reduced, so Im Q at a waist is
+// pi*w^2/lambda0 even inside a crystal. Invert matrices towards the start.
+export function designMirrors(model, target) {
+  const score = waistScore(target);
+  const { steps, forwardCount, error } = path(model);
+  if (error) throw Error(error);
+  if (model.trip !== 'standing') throw Error('Use position fitting for a ring.');
+  const interior = steps.slice(1, forwardCount - 1);
+  let z = 0;
+  for (const [i, step] of interior.entries()) {
+    if (!step.length) continue;
+    const offset = target.z - z;
+    z += step.length;
+    if (offset < 0 || offset > step.length) continue;
+    for (const axis of ['T', 'S']) {
+      if (target[axis] == null) continue;
+      const y = Math.PI * target[axis] ** 2 / model.wavelength;
+      let left = [-offset / step.n, y], right = [(step.length - offset) / step.n, y];
+      for (const p of interior.slice(0, i).reverse()) {
+        const [a, b, c, d] = p[axis];
+        left = transform(left, [d, -b, -c, a]);
+      }
+      for (const p of interior.slice(i + 1)) right = transform(right, p[axis]);
+      const elements = model.elements.map((e) => {
+        if (!e.role) return e;
+        const [x, y] = e.role === 'start' ? [-left[0], left[1]] : right;
+        if (x === 0) return { ...e, type: 'flat' };
+        const cos = Math.cos(e.angle * Math.PI / 180);
+        const radius = (x + y * y / x) * (axis === 'T' ? 1 / cos : cos);
+        return { ...e, type: 'mirror', radius };
+      });
+      if (elements.some((e) => !Number.isFinite(e.radius) || !e.radius)) continue;
+      const trial = { ...model, elements };
+      const result = designSolve(trial);
+      if (margin(result) > 0 && score(result) <= 1) return trial;
+    }
+  }
+  return null;
+}
+
+function margin({ axes }) {
+  if (![axes.T, axes.S].every((a) => a.stable && a.start[1] > 0 &&
+    a.start.every((v, i) => Number.isFinite(v) &&
+      Math.abs(v - a.end[i]) <= 1e-7 * Math.max(1, Math.abs(v), a.start[1]))))
+    return -Infinity;
+  return 1 - Math.max(Math.abs(axes.T.trace), Math.abs(axes.S.trace));
+}
+
+// Search only closed eigenmodes; score both the location and size of each requested waist.
+export function fitCavity(model, variables, target) {
+  requireTravel(variables);
+  const lossFor = waistScore(target);
+  let best = null,
+    score = Infinity;
+  function evaluate(values) {
+    const trial = moveOptics(
+      model,
+      new Map(variables.map(({ index, min, max }, i) => [index, min + values[i] * (max - min)])),
+    );
+    if (!trial || trial.length <= 0) return Infinity;
+    const solution = designSolve(trial);
+    if (!(margin(solution) > 0)) return Infinity;
+    const loss = lossFor(solution);
     if (loss < score) {
       score = loss;
       best = { values: [...values], model: trial };
@@ -405,6 +466,10 @@ export function fitCavity(model, variables, target) {
       ),
     );
   }
+  if (!best) {
+    const stable = suggestStability(model, variables);
+    if (stable) evaluate(variables.map(({ index, min, max }) => (stable.elements[index].z - min) / (max - min)));
+  }
   for (let step = 0.125; best && step > 1e-7 && score > 1; step /= 2) {
     for (let pass = 0; pass < 12 && score > 1; pass++) {
       const before = score;
@@ -418,4 +483,157 @@ export function fitCavity(model, variables, target) {
     }
   }
   return score <= 1 ? best.model : null;
+}
+
+// A mirror appears at most twice on a round trip. Each half trace is
+// quadratic or linear in u = L/R. Split at every +/-1 crossing so even
+// narrow common stability bands have a trial point on both axes.
+function mirrorTrials(model, index, consider) {
+  const mirror = model.elements[index];
+  const trial = (u) => {
+    const elements = model.elements.slice();
+    elements[index] = u === 0 ? { ...mirror, type: 'flat' } : {
+      ...mirror, type: mirror.type === 'flat' ? 'mirror' : mirror.type, radius: model.length / u,
+    };
+    return { ...model, elements };
+  };
+  const [zero, plus, minus] = [0, 1, -1].map((u) => designSolve(trial(u)).axes);
+  const cuts = [0];
+  for (const axis of ['T', 'S']) {
+    const c = zero[axis].trace;
+    const b = (plus[axis].trace - minus[axis].trace) / 2;
+    const a = model.trip === 'standing' && !mirror.role
+      ? (plus[axis].trace + minus[axis].trace) / 2 - c : 0;
+    for (const edge of [-1, 0, 1]) {
+      if (!a) {
+        if (b) cuts.push((edge - c) / b);
+      } else {
+        const disc = b * b - 4 * a * (c - edge);
+        if (disc < 0) continue;
+        const q = -(b + (Math.sign(b) || 1) * Math.sqrt(disc)) / 2;
+        cuts.push(q / a, (c - edge) / q);
+      }
+    }
+  }
+  const points = cuts.filter(Number.isFinite).sort((a, b) => a - b);
+  for (const [i, u] of points.entries()) {
+    consider(trial(u));
+    if (i) consider(trial((u + points[i - 1]) / 2));
+  }
+}
+
+export function suggestStability(model, variables = []) {
+  let best = null, quality = 0, nearest = null, nearestCost = Infinity;
+  function consider(trial, cost = 1) {
+    if (!trial || trial.elements.some((e) => !Number.isFinite(e.radius) || !e.radius)) return;
+    const result = designSolve(trial);
+    if (!result.error && cost < nearestCost) {
+      nearestCost = cost;
+      nearest = trial;
+    }
+    const waistPenalty = result.axes.T.waists.length && result.axes.S.waists.length ? 1 : 2;
+    const value = margin(result) / (cost * waistPenalty);
+    if (value > quality) {
+      best = trial;
+      quality = value;
+    }
+  }
+  if (variables.length) {
+    requireTravel(variables);
+    // Keep unselected optics and all optical powers fixed.
+    let seed = 127;
+    for (let i = 0; i <= 512; i++) {
+      const changes = variables.map(({ index, min, max }) => {
+        const t = variables.length === 1 ? i / 512 :
+          (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+        return [index, min + t * (max - min)];
+      });
+      consider(moveOptics(model, new Map(changes)));
+    }
+    return best;
+  }
+  const mirrors = model.elements.filter(isCavityMirror);
+  if (model.trip === 'standing') {
+    const elements = [...model.elements];
+    if (!mirrors.some((e) => e.role === 'start'))
+      elements.push({ ...cavityOptic('mirror', 0), role: 'start' });
+    if (!mirrors.some((e) => e.role === 'end'))
+      elements.push({ ...cavityOptic('mirror', model.length), role: 'end' });
+    if (elements.length > 60) return null;
+    model = { ...model, elements };
+  } else if (designSolve(model).error) {
+    const folds = [...mirrors].sort((a,b) => a.z - b.z);
+    while (folds.length < 3) folds.push(cavityOptic('flat', 0));
+    const elements = [...model.elements, ...folds.slice(mirrors.length)];
+    if (elements.length > 60) return null;
+    for (const [i, e] of folds.entries())
+      elements[elements.indexOf(e)] = { ...e, z: model.length * i / folds.length };
+    model = { ...model, elements };
+  }
+  consider(model);
+  if (best) return best;
+  for (const [index, e] of model.elements.entries()) {
+    if (e.role === 'start') continue;
+    const limit = e.role === 'end' ? 2 : 1;
+    for (let i = 0; i <= 80; i++) {
+      const z = model.length * limit * i / 80;
+      // Preserve the optical sequence and leave room for distinct mounts.
+      if (model.elements.some((o) => o !== e && (o.z - e.z) * (o.z - z) <= 0 && o.z !== e.z)) continue;
+      consider(moveOptics(model, new Map([[index, z]])), 1 + 8 * Math.abs(z - e.z) / model.length);
+    }
+  }
+  if (!nearest || quality >= 0.25) return best;
+  // A move may repair an overlap but leave an unstable resonator.
+  // Search curvature on that valid path as well.
+  model = nearest;
+  for (const [i, e] of model.elements.entries())
+    if (isCavityMirror(e)) mirrorTrials(model, i, (trial) => {
+      const replacement = trial.elements[i];
+      const sameShape = replacement.type === e.type && Math.sign(replacement.radius) === Math.sign(e.radius);
+      consider(trial, sameShape ? 3 : 5);
+    });
+  if (best) return best;
+
+  // Strong compound systems may require several changes. Weaken the
+  // focusing elements together, then try one concave mirror and plane folds.
+  for (const scale of [2, 4, 8, 16, 64, 256, 1024]) {
+    const elements = model.elements.map((e) => {
+      if (e.type === 'lens') return { ...e, focal: e.focal * scale };
+      return isCavityMirror(e) ? { ...e, radius: e.radius * scale } : e;
+    });
+    if (elements.some((e) => !Number.isFinite(e.focal))) continue;
+    consider({ ...model, elements });
+    const first = elements.findIndex(isCavityMirror);
+    consider({ ...model, elements: elements.map((e, i) => {
+      if (i === first) return { ...e, type: 'mirror', radius: 2 * model.length };
+      return isCavityMirror(e) ? { ...e, type: 'flat' } : e;
+    }) });
+  }
+  return best;
+}
+
+// A separate, explicitly destructive alternative for impossible geometry
+// or missing material data. Never present it as a fit of the original path.
+export function referenceCavity(model) {
+  const { length } = model;
+  const elements = model.trip === 'standing'
+    ? [{ ...cavityOptic('mirror', 0), role: 'start', radius: 2 * length },
+       { ...cavityOptic('mirror', length), role: 'end', radius: 2 * length }]
+    : [{ ...cavityOptic('mirror', 0), radius: 2 * length, angle: 30 },
+       cavityOptic('flat', length / 3), cavityOptic('flat', 2 * length / 3)];
+  const trial = { ...model, elements };
+  return Number.isFinite(2 * length) && margin(designSolve(trial)) > 0 ? trial : null;
+}
+
+// Swapping a plate's incidence plane interchanges the effective propagation
+// lengths. Try each separately, keeping all positions and material data.
+export function designWithPlateRotation(model, target) {
+  for (const [i, e] of model.elements.entries()) {
+    if (!isCavityPlate(e)) continue;
+    const elements = model.elements.slice();
+    elements[i] = { ...e, plane: e.plane === 'S' ? 'T' : 'S' };
+    const trial = designMirrors({ ...model, elements }, target);
+    if (trial) return trial;
+  }
+  return null;
 }

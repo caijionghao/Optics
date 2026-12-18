@@ -463,3 +463,7 @@ dialog .panel-header { border-bottom: 1px solid var(--line); }
   .cavity-list-panel { order: -2; }
   .cavity-editor-panel { order: -1; }
 }
+#c-design { margin: 0 12px 12px; line-height: 1.6; overflow-wrap: anywhere; }
+#c-design > div { margin-block: 5px; }
+.cavity-list-panel .panel-header { flex-wrap: wrap; padding-block: 8px; }
+.cavity-list-panel .panel-header > div { display: flex; flex-wrap: wrap; gap: 5px; }
