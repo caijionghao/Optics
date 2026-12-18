@@ -1,3 +1,4 @@
+import { openLayout } from './cavity-layout.mjs';
 import {
   cavityTypes,
   opticName,
@@ -184,6 +185,24 @@ export function createCavityView(root) {
   observer.observe(bench.svg);
 
   function foldDiagram(layout) {
+    if (layout.layout) {
+      const mirrors = layout.elements.filter(isCavityMirror).sort((a,b) => a.z - b.z);
+      const points = layout.layout;
+      if (points.length === mirrors.length && points.length >= 2 && points.every((p,i) => {
+        if (!i && layout.trip === 'standing') return true;
+        const prev = points.at(i-1);
+        const length = mirrors[i].z - mirrors.at(i-1).z + (i ? 0 : layout.length);
+        return Math.abs(Math.hypot(p.x-prev.x,p.y-prev.y)-length) < 1e-6;
+      })) {
+        const xs = points.map((p) => p.x), ys = points.map((p) => p.y);
+        const scale = Math.min(196/Math.max(1,Math.max(...xs)-Math.min(...xs)),100/Math.max(1,Math.max(...ys)-Math.min(...ys)));
+        const positions = points.map((p) => [25 + (p.x-Math.min(...xs))*scale, 120 - (p.y-Math.min(...ys))*scale]);
+        return `<div class="ring-fold"><svg viewBox="0 0 250 140" aria-label="Saved mirror positions" role="img">
+          <path d="M${positions.join(' L')}${layout.trip === 'ring' ? 'Z' : ''}" stroke="var(--accent)" stroke-width="2" fill="none"/>
+          ${positions.map(([x,y],i) => `<circle cx="${x}" cy="${y}" r="5" fill="var(--violet)"/><text x="${x+8}" y="${y-6}" fill="currentColor">${layout.elements.indexOf(mirrors[i])+1}</text>`).join('')}</svg>
+          <p class="help">Saved 2D positions · Reopen 2D layout to check alignment after edits.</p></div>`;
+      }
+    }
     if (layout.trip !== 'ring') return '';
     const mirrors = layout.elements.filter(isCavityMirror).sort((a, b) => a.z - b.z);
     const bow = mirrors.length === 4;
@@ -191,7 +210,7 @@ export function createCavityView(root) {
     if (mirrors.length !== preset.elements.length || Math.abs(layout.length - preset.length) > 1e-6 ||
         mirrors.some((e, i) => Math.abs(e.z - preset.elements[i].z) > 1e-6 ||
           Math.abs(e.angle - preset.elements[i].angle) > 1e-6))
-      return '<p class="help">Custom ring · Check fold angles and physical closure after changing leg lengths.</p>';
+      return '<p class="help">Custom ring · Use 2D layout to align mirrors after changing leg lengths.</p>';
     const points = bow ? [[25, 16], [225, 16], [25, 76], [225, 76]] :
       [[25, 128], [225, 128], [125, 16]];
     return `<div class="ring-fold"><svg viewBox="0 0 250 ${bow ? 92 : 144}" role="img"
@@ -432,7 +451,7 @@ export function createCavityView(root) {
   function render() {
     root.innerHTML = `<div class="cavity-settings">${panel('Cavity settings', settings())}</div>
       <div class="main-column">
-      <section class="panel cavity-bench-panel"><div class="panel-header"><h2>Optical bench</h2><strong id="c-wavelength"></strong></div>
+      <section class="panel cavity-bench-panel"><div class="panel-header"><h2>Optical bench</h2><strong id="c-wavelength"></strong><button class="button compact primary" data-caction="layout">2D layout</button></div>
         <div id="c-bench"></div><div class="cavity-bench-caption"><span>Unfolded path (mm)</span><span>Drag an optic to move it</span></div><div class="fit-status" id="c-design" role="status"></div></section>
       <section class="panel cavity-list-panel"><div class="panel-header"><h2>Optical elements</h2><div><button class="button compact" data-caction="mirror">Add plane mirror</button> <button class="button primary compact" type="button" data-caction="add">${icon('plus', 14)} Add optic</button></div></div><div class="optic-list" id="c-optics-list"></div></section>
       ${panel('Beam propagation', `<p class="help">${model.trip === 'standing' ? 'Outward pass along the bench. Stability uses the full round trip.' : 'One circuit along the unfolded ring.'}</p>` + select('Plot', 'view', option('w', 'Beam radius', view) + option('curvature', 'Wavefront curvature', view)) + '<div id="c-propagation"></div><div id="c-materials"></div>' + field('Inspect bench position', 'probeZ', probeZ, 'mm') + '<p class="help" id="c-probe-result"></p>')}
@@ -545,8 +564,26 @@ export function createCavityView(root) {
     const action = button?.dataset.caction;
     if (!action) return;
     const invalid = root.querySelector('input:invalid');
-    if (['fit', 'stable', 'apply', 'design', 'rotate'].includes(action) && invalid) {
+    if (['fit', 'stable', 'apply', 'design', 'rotate', 'layout'].includes(action) && invalid) {
       invalid.reportValidity();
+      return;
+    }
+    if (action === 'layout') {
+      try {
+        openLayout(model, selected, (trial, index) => {
+          clearDesign();
+          previous = { model, selected, mapIndex, bounds: new Map(travel), mapMin, mapMax };
+          travel.clear();
+          model = trial;
+          selected = mapIndex = index;
+          mapMin = 0;
+          mapMax = trial.length * (trial.trip === 'standing' ? 2 : 1);
+          guidance = '2D layout applied. Travel bounds cleared for the new path.';
+          render();
+        });
+      } catch (err) {
+        get('c-design').textContent = err.message;
+      }
       return;
     }
     if (['stable', 'design', 'reference', 'rotate', 'triangle', 'bowtie'].includes(action)) {

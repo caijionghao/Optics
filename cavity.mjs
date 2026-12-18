@@ -161,7 +161,11 @@ export function readCavity(raw) {
     if (elements.some((e) => isCavityMirror(e) && !e.role && (e.z <= 0 || e.z >= raw.length)))
       throw Error('Keep cavity mirrors strictly between the start and end mirrors.');
   }
-  return { trip: raw.trip, length: raw.length, wavelength: raw.wavelength, seed: raw.seed, elements };
+  const model = { trip: raw.trip, length: raw.length, wavelength: raw.wavelength, seed: raw.seed, elements };
+  if (Array.isArray(raw.layout) && raw.layout.length === elements.filter(isCavityMirror).length &&
+      raw.layout.every((p) => Number.isFinite(p?.x) && Number.isFinite(p?.y)))
+    model.layout = raw.layout.map(({ x, y }) => ({ x, y }));
+  return model;
 }
 const identity = [1, 0, 0, 1];
 function multiply([a, b, c, d], [e, f, g, h]) {
@@ -399,7 +403,8 @@ export function ringPreset(model, kind) {
     angle: !bow && i === 2 ? 90 - 2 * angle : angle,
     radius: 2 * length,
   }));
-  return { ...model, trip: 'ring', length, elements };
+  const { wavelength, seed } = model;
+  return { trip: 'ring', wavelength, seed, length, elements };
 }
 
 function reciprocal([x, y]) {
