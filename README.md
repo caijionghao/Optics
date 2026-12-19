@@ -2,6 +2,8 @@
 
 Gaussian beam propagation, geometric ray tracing, and two-axis resonator design on an interactive optical bench.
 
+[Run from source with Git and a local server](#run-from-source) · [Download the Windows app](#windows-desktop-app)
+
 ## Windows desktop app
 
 1. [Download OpticsWorkbench-windows-x64.exe](https://github.com/caijionghao/Optics/raw/refs/heads/main/dist/OpticsWorkbench-windows-x64.exe).
@@ -10,15 +12,55 @@ Gaussian beam propagation, geometric ray tracing, and two-axis resonator design 
 
 The executable embeds the simulator and needs no Python or Node.js on Windows. The build is unsigned. Its [SHA-256 checksum](dist/SHA256SUMS) and [third-party notices](dist/THIRD_PARTY_NOTICES.md) are included.
 
-## Browser version
+## Run from source
 
-Install Python 3, then clone the repository or extract its ZIP. Open a terminal in the folder containing `index.html`. In Windows PowerShell, run:
+Install [Git](https://git-scm.com/downloads) and [Python 3](https://www.python.org/downloads/). Git downloads the source and Python serves the app locally. You can run it without building the Windows executable.
+
+### 1. Download the source
+
+Open PowerShell (Windows) or Terminal (macOS or Linux). Go to the folder where you want to keep the project, then run these commands once.
+
+```sh
+git clone https://github.com/caijionghao/Optics.git
+cd Optics
+```
+
+If you already cloned the repository, open a terminal in `Optics` and run `git fetch origin` to refresh the branch list.
+
+**Optional for cavity design.** A fresh clone starts on `main`. To use the linked 1D bench and 2D editor with separate geometry and stability checks, switch to the [cavity design branch](https://github.com/caijionghao/Optics/tree/cavity-design-assistant).
+
+```sh
+git switch cavity-design-assistant
+```
+
+### 2. Start the local server
+
+Run the command for your system from the `Optics` folder containing `index.html`. If you downloaded a ZIP, use the extracted folder containing `index.html`.
+
+**Windows PowerShell**
 
 ```powershell
 py -3 -m http.server 3000 --bind 127.0.0.1
 ```
 
-On macOS or Linux, use `python3` in place of `py -3`. Keep the terminal open and go to [http://localhost:3000](http://localhost:3000) in your browser. Press Ctrl+C in the terminal to stop the server.
+If Windows cannot find `py`, use `python` in place of `py -3` with Python 3 installed.
+
+**macOS or Linux**
+
+```sh
+python3 -m http.server 3000 --bind 127.0.0.1
+```
+
+### 3. Open Optics Workbench
+
+Keep the terminal open and visit [http://127.0.0.1:3000/](http://127.0.0.1:3000/) in your browser. Use this address so the browser can load the JavaScript modules. Choose **Cavity design** to open the resonator tools.
+
+- **Stop** the server with `Ctrl+C` in the terminal.
+- **Restart** by opening a terminal in `Optics` and repeating step 2.
+- **Update** the current branch with `git pull --ff-only` from `Optics`. Use `git switch main` to return to the default branch.
+- **Port already in use?** Replace `3000` with `8000` in both the server command and the browser address.
+
+## Browser version
 
 An example bench opens automatically. Drag an optic to change its position, use **Fit** in Gaussian mode to target a waist, or use **Optimization** in ray mode to improve collection. Use **Export project** to keep a prescription as JSON.
 
