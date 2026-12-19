@@ -16,7 +16,7 @@ export const isCavityPlate = (e) => ['crystal', 'brewster', 'window'].includes(e
 export const isCavityMirror = (e) => ['mirror', 'cylinderT', 'cylinderS', 'flat'].includes(e?.type);
 export function opticName(e) {
   if (!isCavityMirror(e)) return cavityTypes[e.type];
-  const role = e.role === 'start' ? 'Start mirror' : e.role === 'end' ? 'End mirror' : 'Cavity mirror';
+  const role = e.role === 'start' ? 'Start mirror' : e.role === 'end' ? 'End mirror' : 'Steering mirror';
   return role + ' · ' + cavityTypes[e.type].replace(' mirror', '');
 }
 
@@ -103,10 +103,17 @@ export function defaultCavity() {
     ],
   };
 }
+// Always encounter a boundary reflection outside any coincident thin optic,
+// regardless of which one was added first.
+function pathOrder(a, b) {
+  const rank = (e) => e.role === 'start' ? -1 : e.role === 'end' ? 1 : 0;
+  return a.z - b.z || rank(a) - rank(b);
+}
+
 // Distances follow optical order, even when elements were added out of order.
 // A plate's station is its entrance, so this is not the intervening air gap.
 export function cavityStations(model) {
-  const ordered = model.elements.map((o, i) => ({ o, i })).sort((a, b) => a.o.z - b.o.z);
+  const ordered = model.elements.map((o, i) => ({ o, i })).sort((a, b) => pathOrder(a.o, b.o));
   return ordered.map(({ o, i }, j) => {
     const previous = ordered[j - 1] ?? (model.trip === 'ring' ? ordered.at(-1) : null);
     const spacing = previous ? o.z - previous.o.z + (j === 0 ? model.length : 0) : null;
@@ -157,14 +164,14 @@ export function readCavity(raw) {
       if (!isCavityMirror(e) || !['start', 'end'].includes(e.role))
         throw Error('Only mirrors can define the start and end of a cavity.');
       optic.role = e.role;
+      if (e.standingOnly === true) optic.standingOnly = true;
     }
     return optic;
   });
   if (raw.trip === 'standing') {
-    // Infer roles only when opening a legacy prescription or converting a ring.
-    const legacy = !elements.some((e) => e.role);
+    // Older files can have just one of the two role labels.
     for (const [role, z] of [['start', 0], ['end', raw.length]]) {
-      const mirrors = elements.filter((e) => legacy ? isCavityMirror(e) && e.z === z : e.role === role);
+      const mirrors = elements.filter((e) => e.role === role || (!e.role && isCavityMirror(e) && e.z === z));
       if (mirrors.length > 1 || (mirrors.length && mirrors[0].z !== z))
         throw Error('Use one start mirror at 0 mm and one end mirror at the one-way length.');
       if (mirrors.length) mirrors[0].role = role;
@@ -173,10 +180,60 @@ export function readCavity(raw) {
       throw Error('Keep cavity mirrors strictly between the start and end mirrors.');
   }
   const model = { trip: raw.trip, length: raw.length, wavelength: raw.wavelength, seed: raw.seed, elements };
-  if (Array.isArray(raw.layout) && raw.layout.length === elements.filter(isCavityMirror).length &&
+  // Keep the saved ring polygon while temporary endpoint mirrors are in use.
+  const mirrors = elements.filter(isCavityMirror);
+  if (Array.isArray(raw.layout) &&
+      [mirrors.length, mirrors.filter((e) => !e.standingOnly).length].includes(raw.layout.length) &&
       raw.layout.every((p) => Number.isFinite(p?.x) && Number.isFinite(p?.y)))
     model.layout = raw.layout.map(({ x, y }) => ({ x, y }));
+  if (raw.trip === 'ring') {
+    for (const role of ['start', 'end']) {
+      const e = raw.standingMirrors?.[role];
+      if (isCavityMirror(e) && Number.isFinite(e.radius) && e.radius !== 0 &&
+          Number.isFinite(e.angle) && Math.abs(e.angle) < 90)
+        (model.standingMirrors ??= {})[role] = { type: e.type, radius: e.radius, angle: e.angle };
+    }
+  }
   return model;
+}
+
+export function missingEndpoints(model) {
+  return model.trip === 'standing'
+    ? ['start', 'end'].filter((role) => !model.elements.some((e) => e.role === role))
+    : [];
+}
+
+export function standingEndpoint(role, length, shape) {
+  return { ...cavityOptic('flat', role === 'start' ? 0 : length), ...shape, role, standingOnly: true };
+}
+
+// Unfold the whole circuit, including any optics on the return leg. A plane
+// mirror at an empty boundary adds no focusing power. These extra reflections
+// belong only to the standing wave and must never become folds in the ring.
+export function changeCavityTrip(model, trip) {
+  if (model.trip === trip) return model;
+  if (trip === 'standing') {
+    const standing = readCavity({ ...model, trip });
+    const missing = missingEndpoints(standing);
+    const excess = standing.elements.length + missing.length - 60;
+    if (excess > 0)
+      throw Error(`Remove ${excess === 1 ? 'one optic' : 'two optics'} to make room for the standing-wave mirrors.`);
+    for (const role of missing)
+      standing.elements.push(standingEndpoint(role, model.length, model.standingMirrors?.[role]));
+    return standing;
+  }
+  const standingMirrors = {};
+  const elements = model.elements.filter((e) => {
+    if (!e.standingOnly) return true;
+    if (e.type !== 'flat' || e.angle || e.radius !== cavityOptic('flat', 0).radius)
+      standingMirrors[e.role] = { type: e.type, radius: e.radius, angle: e.angle };
+    return false;
+  });
+  // A 2D layout applied in standing-wave mode may include the endpoints.
+  const folds = cavityStations(model).filter(({ o }) => isCavityMirror(o));
+  const layout = model.layout?.length === folds.length
+    ? model.layout.filter((_, i) => !folds[i].o.standingOnly) : model.layout;
+  return readCavity({ ...model, trip, elements, layout, standingMirrors });
 }
 const identity = [1, 0, 0, 1];
 function multiply([a, b, c, d], [e, f, g, h]) {
@@ -187,7 +244,7 @@ function transform([x, y], [a, b, c, d]) {
   return [((a * x + b) * (c * x + d) + a * c * y * y) / den, (y * (a * d - b * c)) / den];
 }
 function path(model) {
-  const elements = [...model.elements].sort((a, b) => a.z - b.z);
+  const elements = [...model.elements].sort(pathOrder);
   const steps = [];
   let error = '',
     z = 0;
@@ -257,7 +314,7 @@ function path(model) {
     }
   }
   if (!error && model.trip === 'ring' && elements.at(-1)?.z === model.length)
-    error = 'Move the last ring optic before the perimeter to leave room for the return leg.';
+    error = 'Increase the ring perimeter or move the last optic inward to leave room for the return leg.';
   if (!error && model.trip === 'ring' && elements.filter(isCavityMirror).length < 3)
     error = 'Add at least three steering mirrors for a folded ring and include its return leg in the perimeter.';
   if (!error && model.trip === 'ring') {

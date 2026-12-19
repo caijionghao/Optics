@@ -452,8 +452,49 @@ dialog .panel-header { border-bottom: 1px solid var(--line); }
 .cavity-bench-optic[aria-pressed="true"] text { fill: var(--accent-strong); font-weight: 750; }
 .cavity-bench-range { fill: var(--bench-amber); opacity: .24; pointer-events: none; }
 .cavity-bench-caption { display: flex; justify-content: space-between; gap: 8px; padding: 8px 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
-.cavity-list-panel .optic-row { grid-template-columns: minmax(0, 1fr); }
-.cavity-list-panel .optic-link small { overflow-wrap: anywhere; }
+[data-endpoint="start"] { --endpoint: var(--bench-mint); }
+[data-endpoint="end"] { --endpoint: var(--bench-amber); }
+.cavity-bench-optic[data-endpoint="start"] { cursor: pointer; }
+.cavity-bench-optic[data-endpoint] path { stroke: var(--endpoint); stroke-width: 3; }
+.cavity-bench-optic[data-endpoint] text { fill: var(--endpoint); font-size: 12px; font-weight: 720; }
+.cavity-bench-optic .cavity-end-label { fill: color-mix(in srgb, var(--endpoint) 13%, var(--bench-bg)); }
+.cavity-bench-optic[aria-pressed="true"] .cavity-bench-hit { fill: var(--bench-hit); stroke: var(--bench-hit-edge); }
+.cavity-bench-optic[aria-pressed="true"] .cavity-end-label { fill: var(--endpoint); }
+.cavity-bench-optic[aria-pressed="true"] .cavity-end-name { fill: var(--bench-bg); }
+.cavity-list-panel { container-type: inline-size; }
+.cavity-list-panel .optic-row { min-width: 0; gap: 4px; }
+.cavity-list-panel .optic-link { min-width: 0; padding: 9px 10px; }
+.cavity-list-panel .optic-link small { display: block; font-size: 12px; overflow-wrap: anywhere; }
+.cavity-list-panel .optic-link strong { white-space: normal; overflow-wrap: anywhere; }
+.cavity-list-panel .optic-position { font-size: 12px; }
+.cavity-list-panel .optic-row[data-endpoint] {
+  background: color-mix(in srgb, var(--endpoint) 6%, var(--panel));
+  box-shadow: inset 3px 0 var(--endpoint);
+}
+.cavity-list-panel .optic-row[data-endpoint]:is(.active, :hover) {
+  background: color-mix(in srgb, var(--endpoint) 13%, var(--panel));
+}
+.cavity-list-panel .optic-row.active { outline: 1px solid var(--active-line); outline-offset: -1px; }
+.cavity-list-panel [data-endpoint] .optic-symbol {
+  background: color-mix(in srgb, var(--endpoint) 10%, var(--panel));
+  border-color: color-mix(in srgb, var(--endpoint) 30%, var(--panel));
+  color: var(--endpoint);
+}
+.cavity-list-panel [data-endpoint] strong, #c-editor strong[data-endpoint], .c-required, .button.c-restore { color: var(--endpoint); }
+.cavity-list-panel .c-required, .cavity-list-panel .c-remove {
+  width: 90px; margin-right: 7px; padding-inline: 5px; text-align: center; font-size: 12px; font-weight: 600;
+}
+.cavity-list-panel .c-remove:hover:not(:disabled) { color: var(--warn); border-color: currentColor; }
+.c-removal { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
+@container (max-width: 555px) {
+  .cavity-list-panel .optic-link { grid-template-columns: 30px minmax(0,1fr); gap: 3px 8px; padding-inline: 8px 0; }
+  .cavity-list-panel .optic-symbol { grid-row: span 2; }
+  .cavity-list-panel .optic-position { grid-column: 2; }
+}
+@container (max-width: 420px) {
+  .cavity-list-panel .c-remove { width: 38px; min-height: 38px; }
+  .cavity-list-panel .c-remove span, .cavity-list-panel .c-required { display: none; }
+}
 .cavity-list-panel .optic-list > .help { padding: 8px; }
 @media (max-width: 720px) {
   .cavity-settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -489,6 +530,9 @@ dialog .panel-header { border-bottom: 1px solid var(--line); }
 .xy-mirror:active { cursor: grabbing; }
 .xy-mirror path { stroke: var(--text); fill: none; stroke-width: 5; stroke-linecap: round; }
 .xy-mirror.active path { stroke: var(--violet); }
+.xy-mirror[data-endpoint] path { stroke: var(--endpoint); }
+.xy-mirror[data-endpoint].active circle { stroke: var(--endpoint); stroke-width: 1.5; }
+.xy-mirror[data-endpoint] text { fill: var(--endpoint); }
 .xy-mirror text { fill: var(--text); text-anchor: middle; font: bold 14px var(--mono); paint-order: stroke; stroke: var(--bench-bg); stroke-width: 4; }
 .optic-link .c-spacing { display: block; color: var(--accent-strong); margin-top: 3px; }
 .xy-preview { min-width: 0; }

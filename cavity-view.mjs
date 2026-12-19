@@ -8,6 +8,9 @@ import {
   cavityOptic,
   defaultCavity,
   readCavity,
+  changeCavityTrip,
+  missingEndpoints,
+  standingEndpoint,
   solveCavity,
   fitCavity,
   suggestStability,
@@ -108,6 +111,27 @@ export function createCavityView(root) {
     guidance = notice = '';
   }
 
+  // The list is ordered by position, but the inspector, fit bounds and
+  // stability scan refer to indices in the original prescription.
+  function replaceModel(next, removed) {
+    if (removed.length) {
+      const kept = model.elements.map((_, i) => i).filter((i) => !removed.includes(i));
+      const remap = (i) => {
+        if (kept.includes(i)) return kept.indexOf(i);
+        if (!kept.length || !model.elements[i]) return 0;
+        const distance = (j) => Math.abs(model.elements[j].z - model.elements[i].z);
+        const nearest = kept.reduce((best, j) => distance(j) < distance(best) ? j : best);
+        return kept.indexOf(nearest);
+      };
+      selected = remap(selected);
+      mapIndex = remap(mapIndex);
+      const bounds = new Map(travel);
+      travel.clear();
+      kept.forEach((old, i) => { if (bounds.has(old)) travel.set(i, bounds.get(old)); });
+    }
+    model = next;
+  }
+
   function targetLocation(layout) {
     if (target.z > layout.length) return 'outside the path';
     const rows = cavityStations(layout);
@@ -182,7 +206,9 @@ export function createCavityView(root) {
       if (guidance) message += '<br>' + guidance;
       if (unstable.length && !travel.size && guidance)
         message += '<div>' + action('reference', 'Preview stable replacement') + '</div>';
-      if (previous) message += '<div>' + action('undo', 'Undo design') + '</div>';
+      if (previous) message += previous.removed
+        ? `<div class="c-removal">Removed ${previous.removed} ${action('undo', 'Undo removal')}</div>`
+        : '<div>' + action('undo', 'Undo design') + '</div>';
     }
     get('c-design').innerHTML = (proposal || page !== 'bench' ? '' : foldDiagram(model)) + message;
   }
@@ -266,6 +292,9 @@ export function createCavityView(root) {
   }
 
   function settings() {
+    const added = model.elements.filter((o) => o.standingOnly).map((o) => o.role);
+    const note = added.length === 2 ? 'The added start and end mirrors are used only in standing-wave mode.'
+      : added.length ? `The added ${added[0]} mirror is used only in standing-wave mode.` : '';
     return `<div class="cavity-settings-grid">
       ${field('Target vacuum wavelength', 'wavelength', model.wavelength, 'nm')}
       ${select('Round trip', 'trip', option('standing', 'Standing wave', model.trip) + option('ring', 'Ring', model.trip))}
@@ -275,10 +304,7 @@ export function createCavityView(root) {
       <button class="button compact" data-caction="triangle">3-mirror ring</button>
       <button class="button compact" data-caction="bowtie">4-mirror bow tie</button></div>
       <p class="help">The target wavelength drives the two-axis Gaussian ABCD calculation and material dispersion.
-      ${model.trip === 'ring' ? 'Include the return leg in the ring perimeter.' : 'The start mirror stays at 0 mm. Moving the end mirror sets the one-way length.'}</p>
-      ${model.trip === 'standing' ? ['start', 'end']
-        .filter((role) => !model.elements.some((o) => o.role === role))
-        .map((role) => `<button class="button" data-caction="${role}">Add ${role} mirror</button>`).join('') : ''}`;
+      ${model.trip === 'ring' ? 'Include the return leg in the ring perimeter.' : 'The start mirror stays at 0 mm. Moving the end mirror sets the one-way length.'} ${note}</p>`;
   }
 
   function plateDetails(o) {
@@ -295,8 +321,11 @@ export function createCavityView(root) {
 
   function opticsList(layout = model, active = selected, preview = false) {
     const tag = preview ? 'div' : 'button';
-    return (
-      cavityStations(layout)
+    const missing = preview ? [] : missingEndpoints(layout);
+    const restore = (role) => missing.includes(role)
+      ? `<button type="button" class="button compact c-restore" data-endpoint="${role}" data-caction="${role}">${icon('plus', 16)} Add ${role} mirror</button>`
+      : '';
+    const rows = cavityStations(layout)
         .map(({ o, i, spacing, from, returning }) => {
           const relative = spacing == null ? (o.z === 0 ? 'Path origin' : 'First optic') :
             `${returning ? 'Return · ' : ''}${fmt(spacing)} mm from optic ${from + 1}`;
@@ -308,26 +337,32 @@ export function createCavityView(root) {
               : o.type === 'flat'
                 ? `Plane · ${fmt(o.angle)}° incidence`
                 : `R = ${fmt(o.radius)} mm · ${fmt(o.angle)}° incidence`;
-          return `<div class="optic-row ${active === i ? 'active' : ''}"><${tag} class="optic-link"
+          const name = opticName(o);
+          const remove = `Remove optic ${i + 1} · ${name} at ${fmt(o.z)} mm`;
+          const control = preview ? '' : o.role
+            ? '<span class="c-required" title="Required in a standing-wave cavity">Required</span>'
+            : `<button type="button" class="button quiet c-remove" data-caction="remove" data-index="${i}" aria-label="${remove}" title="${remove}">${icon('trash', 16)}<span>Remove</span></button>`;
+          return `<div class="optic-row ${active === i ? 'active' : ''}" ${o.role ? `data-endpoint="${o.role}"` : ''}><${tag} class="optic-link"
         ${preview ? '' : `type="button" data-coptic="${i}" aria-pressed="${active === i}"`}>
         <span class="optic-symbol">${icon(plate ? 'window' : isCavityMirror(o) ? 'mirror' : 'lens', 17)}</span>
-        <span><strong>${i + 1} · ${opticName(o)}</strong><small>${details}</small><small class="c-spacing">${relative}</small></span>
-        <span class="optic-position">z = ${fmt(o.z)} mm</span></${tag}></div>`;
+        <span><strong>${i + 1} · ${name}</strong><small>${details}</small><small class="c-spacing">${relative}</small></span>
+        <span class="optic-position">z = ${fmt(o.z)} mm</span></${tag}>${control}</div>`;
         })
-        .join('') || '<p class="help">Add an optic to start building the cavity.</p>'
-    );
+        .join('');
+    return restore('start') + rows + restore('end') || '<p class="help">Add an optic to start building the cavity.</p>';
   }
 
   function editor() {
     const e = model.elements[selected];
     const types = Object.keys(cavityTypes).filter((type) => !e?.role || isCavityMirror({ type }));
-    return `${e ? `<strong>${selected + 1} · ${opticName(e)}</strong>` : '<p class="help">Select an optic on the bench or in the list.</p>'}
+    return `${e ? `<strong ${e.role ? `data-endpoint="${e.role}"` : ''}>${selected + 1} · ${opticName(e)}</strong>` : '<p class="help">Select an optic on the bench or in the list.</p>'}
       ${
         e
           ? `${select(e.role ? 'Mirror shape' : 'Element type', 'type', types.map((type) => option(type, opticName({ type, role: e.role }), e.type)).join(''))}
       ${e.role === 'start' ? '<p class="help">Fixed at 0 mm. Reflects once per round trip.</p>'
         : e.role === 'end' ? '<p class="help">Sets the one-way length. Reflects once per round trip.</p>'
         : isCavityMirror(e) ? `<p class="help">${e.type === 'flat' ? 'Acts like a plane window with no focusing power.' : 'Acts like a thin lens on the unfolded path.'} ${model.trip === 'standing' ? 'Traversed on both passes.' : 'Traversed once per circuit.'}</p>` : ''}
+      ${e.standingOnly ? '<p class="help">This mirror closes the standing-wave path. Its settings are kept separately when you switch to a ring.</p>' : ''}
       <div class="field-grid">${e.role === 'start' ? '' : field('Position', 'z', e.z, 'mm')}
       ${['mirror', 'cylinderT', 'cylinderS'].includes(e.type) ? field('Radius (+ concave)', 'radius', e.radius, 'mm') : ''}
       ${['mirror', 'cylinderT', 'cylinderS', 'crystal', 'window'].includes(e.type) ? field('Incidence from normal', 'angle', e.angle, '°') : ''}
@@ -545,14 +580,20 @@ export function createCavityView(root) {
       if (el.checked) travel.set(i, { min: Math.max(0, z - model.length / 5), max: z + model.length / 5 });
       else travel.delete(i);
     } else if (s === 'trip') {
+      let next;
       try {
-        model = readCavity({ ...model, trip: el.value });
+        next = changeCavityTrip(model, el.value);
       } catch (err) {
         el.value = model.trip;
         el.setCustomValidity(err.message);
         el.reportValidity();
         return;
       }
+      const removed = model.elements.flatMap((o, i) => o.standingOnly && next.trip === 'ring' ? [i] : []);
+      replaceModel(next, removed);
+      clearDesign();
+      render();
+      return;
     } else if (s === 'type') {
       const next = el.value;
       if (model.trip === 'standing' && !e.role && isCavityMirror({ type: next }) &&
@@ -747,8 +788,10 @@ export function createCavityView(root) {
     }
     clearDesign();
     if (['add', 'mirror', 'start', 'end'].includes(action)) {
+      if (['start', 'end'].includes(action) && !missingEndpoints(model).includes(action)) return;
       if (model.elements.length >= 60) {
-        get('c-fit-result').textContent = 'The cavity supports up to 60 optics.';
+        guidance = 'The cavity supports up to 60 optics. Remove an optic before adding another.';
+        showDesign();
         return;
       }
       const gap = largestGap();
@@ -759,13 +802,21 @@ export function createCavityView(root) {
       }
       const optic = action === 'mirror' ? cavityOptic('flat', gap) : action === 'add'
         ? cavityOptic('lens', model.length * 0.25)
-        : { ...cavityOptic('mirror', action === 'start' ? 0 : model.length), role: action };
+        : standingEndpoint(action, model.length);
       selected = model.elements.push(optic) - 1;
     } else if (action === 'remove') {
-      model.elements.splice(selected, 1);
-      selected = Math.max(0, selected - 1);
-      travel.clear();
-      mapIndex = Math.max(0, Math.min(mapIndex, model.elements.length - 1));
+      const index = Number(button.dataset.index ?? selected);
+      const optic = model.elements[index];
+      if (!optic || optic.role) return;
+      previous = { model, selected, mapIndex, bounds: new Map(travel), mapMin, mapMax,
+        removed: `${opticName(optic)} at ${fmt(optic.z)} mm.` };
+      const next = { ...model, elements: model.elements.filter((_, i) => i !== index) };
+      if (isCavityMirror(optic)) delete next.layout;
+      replaceModel(next, [index]);
+      render();
+      const focus = get('c-optics-list').querySelector(`[data-coptic="${selected}"]`) ?? root.querySelector('[data-caction="add"]');
+      focus.focus({ preventScroll: true });
+      return;
     } else if (action === 'fit') {
       try {
         const fit = fitCavity(model, variables(), target);

@@ -194,8 +194,10 @@ function scene(model, result, selected, camera) {
     const e = model.elements[m.index];
     const sag = e.type === 'flat' || e.type === 'cylinderS' ? 0 : 5 * Math.sign(e.radius);
     const tag = along(p, n + Math.PI, 30);
+    const name = e.role === 'start' ? 'Start mirror' : e.role === 'end' ? 'End mirror' : 'Steering mirror';
     labels.push(`<g class="xy-mirror${active ? ' active' : ''}" data-vertex="${i}" role="button"
-        aria-label="Mirror ${m.index+1}" aria-pressed="${active}" tabindex="0">
+        ${e.role ? `data-endpoint="${e.role}"` : ''} aria-label="${name} ${m.index+1}" aria-pressed="${active}" tabindex="0">
+        <title>${m.index+1} · ${name}</title>
         <circle cx="${p.x}" cy="${p.y}" r="22" fill="transparent"/>
         <path transform="translate(${p.x} ${p.y}) rotate(${n/rad})" d="M${sag} -16Q${-sag} 0 ${sag} 16"/>
         <text x="${tag.x}" y="${tag.y+5}">${m.index+1}</text></g>`);
@@ -220,7 +222,7 @@ export function openLayout(model, selected, apply, opticsList) {
     <svg class="xy-canvas" role="group" aria-label="Mirror positions and centered beam path"></svg>
     <div class="xy-info"><strong data-status role="status"></strong></div>
     <div class="xy-inputs"><label class="field"><span class="field-label">Mirror</span><span class="field-box"><select>
-    ${stations(model).map((e,i) => `<option value="${i}">${e.index+1}</option>`).join('')}</select></span></label>
+    ${stations(model).map((e,i) => `<option value="${i}">${e.index+1}${e.role === 'start' ? ' · Start' : e.role === 'end' ? ' · End' : ''}</option>`).join('')}</select></span></label>
     ${field('x','X','mm')}${field('y','Y','mm')}</div>
     <div class="xy-readout"></div>
     <details class="xy-preview"><summary>1D bench and optic spacing</summary>

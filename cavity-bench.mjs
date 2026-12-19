@@ -86,11 +86,14 @@ export function createCavityBench({ onSelect, onMove, onMoveEnd }) {
             bounds && Number.isFinite(bounds.min) && bounds.max > bounds.min
               ? `<rect class="cavity-bench-range" x="${x(Math.max(domain[0], Math.min(domain[1], bounds.min)))}" y="100" width="${Math.max(0, x(Math.min(domain[1], bounds.max)) - x(Math.max(domain[0], bounds.min)))}" height="10"/>`
               : '';
+          const label = optic.role ? `<rect class="cavity-end-label" x="-25" y="-73" width="50" height="21" rx="6"/>
+            <text class="cavity-end-name" y="-58">${optic.role === 'start' ? 'Start' : 'End'}</text>` : '';
           return `${band}<g class="cavity-bench-optic" data-cbench="${index}" tabindex="0" role="button"
+          ${optic.role ? `data-endpoint="${optic.role}"` : ''}
           aria-pressed="${selected === index}" aria-label="${opticName(optic)}, ${fmt(optic.z)} mm" transform="translate(${position},${axisY})">
           <title>${index + 1} · ${opticName(optic)} · ${fmt(optic.z)} mm</title>
-          <rect class="cavity-bench-hit" x="-14" y="-56" width="${28 + length}" height="90"/>
-          ${shape}<text x="0" y="-38">${index + 1}</text>
+          <rect class="cavity-bench-hit" x="-14" y="-49" width="${28 + length}" height="83" rx="6"/>
+          ${label}${shape}<text x="0" y="-38">${index + 1}</text>
         </g>`;
         })
         .join('')}`;
