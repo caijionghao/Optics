@@ -103,6 +103,10 @@ export function defaultCavity() {
     ],
   };
 }
+// The end of the unfolded circuit is the ring origin again. A standing-wave
+// end mirror there must never be treated as another fold at the perimeter.
+export const isStandingOnly = (e) => e.role === 'end' || e.standingOnly === true;
+
 // Always encounter a boundary reflection outside any coincident thin optic,
 // regardless of which one was added first.
 function pathOrder(a, b) {
@@ -183,15 +187,25 @@ export function readCavity(raw) {
   // Keep the saved ring polygon while temporary endpoint mirrors are in use.
   const mirrors = elements.filter(isCavityMirror);
   if (Array.isArray(raw.layout) &&
-      [mirrors.length, mirrors.filter((e) => !e.standingOnly).length].includes(raw.layout.length) &&
+      [mirrors.length, mirrors.filter((e) => !isStandingOnly(e)).length].includes(raw.layout.length) &&
       raw.layout.every((p) => Number.isFinite(p?.x) && Number.isFinite(p?.y)))
     model.layout = raw.layout.map(({ x, y }) => ({ x, y }));
+  if (raw.trip === 'standing' && Array.isArray(raw.ringLayout) &&
+      raw.ringLayout.length === mirrors.filter((e) => !isStandingOnly(e)).length &&
+      raw.ringLayout.every((p) => Number.isFinite(p?.x) && Number.isFinite(p?.y)))
+    model.ringLayout = raw.ringLayout.map(({ x, y }) => ({ x, y }));
   if (raw.trip === 'ring') {
     for (const role of ['start', 'end']) {
       const e = raw.standingMirrors?.[role];
       if (isCavityMirror(e) && Number.isFinite(e.radius) && e.radius !== 0 &&
-          Number.isFinite(e.angle) && Math.abs(e.angle) < 90)
-        (model.standingMirrors ??= {})[role] = { type: e.type, radius: e.radius, angle: e.angle };
+          Number.isFinite(e.angle) && Math.abs(e.angle) < 90) {
+        const saved = { type: e.type, radius: e.radius, angle: e.angle };
+        if (role === 'end' && e.original === true) saved.original = true;
+        if (Number.isInteger(e.slot) && e.slot >= 0 && e.slot < 60) saved.slot = e.slot;
+        if (Number.isFinite(e.point?.x) && Number.isFinite(e.point?.y))
+          saved.point = { x: e.point.x, y: e.point.y };
+        (model.standingMirrors ??= {})[role] = saved;
+      }
     }
   }
   return model;
@@ -203,8 +217,14 @@ export function missingEndpoints(model) {
     : [];
 }
 
-export function standingEndpoint(role, length, shape) {
-  return { ...cavityOptic('flat', role === 'start' ? 0 : length), ...shape, role, standingOnly: true };
+export function standingEndpoint(role, length, saved) {
+  const optic = { ...cavityOptic('flat', role === 'start' ? 0 : length), role };
+  if (saved) {
+    const { type, angle, radius } = saved;
+    Object.assign(optic, { type, angle, radius });
+  }
+  if (!saved?.original) optic.standingOnly = true;
+  return optic;
 }
 
 // Unfold the whole circuit, including any optics on the return leg. A plane
@@ -218,23 +238,261 @@ export function changeCavityTrip(model, trip) {
     const excess = standing.elements.length + missing.length - 60;
     if (excess > 0)
       throw Error(`Remove ${excess === 1 ? 'one optic' : 'two optics'} to make room for the standing-wave mirrors.`);
-    for (const role of missing)
-      standing.elements.push(standingEndpoint(role, model.length, model.standingMirrors?.[role]));
+    const slot = (role) => model.standingMirrors?.[role]?.slot ?? Number.MAX_SAFE_INTEGER;
+    for (const role of missing.sort((a, b) => slot(a) - slot(b)))
+      standing.elements.splice(slot(role), 0, standingEndpoint(role, model.length, model.standingMirrors?.[role]));
+    // Layout vertices follow optical order, independently of insertion order.
+    if (standing.layout && missing.length && missing.every((role) => model.standingMirrors?.[role]?.point)) {
+      const points = [...standing.layout];
+      if (missing.includes('start')) points.unshift(model.standingMirrors.start.point);
+      if (missing.includes('end')) points.push(model.standingMirrors.end.point);
+      const folds = cavityStations(standing).filter(({o}) => isCavityMirror(o));
+      if (points.length === folds.length && points.every((p, i) => !i ||
+          Math.abs(Math.hypot(p.x - points[i-1].x, p.y - points[i-1].y) -
+            (folds[i].o.z - folds[i-1].o.z)) < 1e-6)) standing.layout = points;
+    }
     return standing;
   }
   const standingMirrors = {};
-  const elements = model.elements.filter((e) => {
-    if (!e.standingOnly) return true;
-    if (e.type !== 'flat' || e.angle || e.radius !== cavityOptic('flat', 0).radius)
-      standingMirrors[e.role] = { type: e.type, radius: e.radius, angle: e.angle };
+  const folds = cavityStations(model).filter(({ o }) => isCavityMirror(o));
+  const fullLayout = model.layout?.length === folds.length;
+  const lastShared = model.elements.findLastIndex((e) => !isStandingOnly(e));
+  const elements = model.elements.filter((e, i) => {
+    if (!isStandingOnly(e)) return true;
+    // Older standing prescriptions had no standingOnly flag. Preserve the
+    // mirror's shape and its optic number even after saving the ring to disk.
+    const saved = { type: e.type, radius: e.radius, angle: e.angle };
+    if (!e.standingOnly) saved.original = true;
+    if (fullLayout) saved.point = e.role === 'start' ? model.layout[0] : model.layout.at(-1);
+    if (i < lastShared || saved.original || (e.role === 'end' && i < model.elements.length - 1)) saved.slot = i;
+    if (saved.slot != null || saved.point || e.type !== 'flat' || e.angle || e.radius !== cavityOptic('flat', 0).radius)
+      standingMirrors[e.role] = saved;
     return false;
   });
   // A 2D layout applied in standing-wave mode may include the endpoints.
-  const folds = cavityStations(model).filter(({ o }) => isCavityMirror(o));
-  const layout = model.layout?.length === folds.length
-    ? model.layout.filter((_, i) => !folds[i].o.standingOnly) : model.layout;
-  return readCavity({ ...model, trip, elements, layout, standingMirrors });
+  const layout = fullLayout
+    ? model.layout.filter((_, i) => !isStandingOnly(folds[i].o)) : model.layout;
+  return readCavity({ ...model, trip, elements, layout: model.ringLayout ?? layout, standingMirrors });
 }
+const rad = Math.PI / 180;
+const distance = (a, b) => Math.hypot(b.x - a.x, b.y - a.y);
+const direction = (a, b) => Math.atan2(b.y - a.y, b.x - a.x);
+const along = (p, a, r) => ({ x: p.x + r * Math.cos(a), y: p.y + r * Math.sin(a) });
+const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+const near = (a, b) => Math.abs(a - b) < 1e-7 * Math.max(1, Math.abs(b));
+
+export function stations(model) {
+  return model.elements.map((e, index) => ({ ...e, index })).filter(isCavityMirror).sort((a, b) => a.z - b.z);
+}
+
+export function legLengths(model, mirrors) {
+  const legs = mirrors.slice(1).map((e, i) => e.z - mirrors[i].z);
+  if (model.trip === 'ring') legs.push(model.length - mirrors.at(-1).z + mirrors[0].z);
+  return legs;
+}
+
+// One possible closed polygon for prescribed leg lengths. The longest side
+// subtends the major arc when the circumcenter is outside the polygon.
+function cyclicPolygon(legs) {
+  const longest = Math.max(...legs);
+  const index = legs.indexOf(longest);
+  if (2 * longest >= legs.reduce((s, l) => s + l, 0))
+    throw Error('Shorten the longest ring leg to less than half the perimeter.');
+  const arcs = (diameter) => legs.map((l) => 2 * Math.asin(l / diameter));
+  const sum = (values) => values.reduce((s, a) => s + a, 0);
+  const major = sum(arcs(longest)) < 2 * Math.PI;
+  const residual = (d) => {
+    const angles = arcs(d);
+    return major ? 2 * angles[index] - sum(angles) : sum(angles) - 2 * Math.PI;
+  };
+  let lo = longest, hi = 2 * longest;
+  while (residual(hi) > 0 && hi < 1e9 * longest) hi *= 2;
+  for (let i = 0; i < 64; i++) {
+    const mid = (lo + hi) / 2;
+    if (residual(mid) > 0) lo = mid;
+    else hi = mid;
+  }
+  const angles = arcs(hi);
+  if (major) angles[index] = 2 * Math.PI - angles[index];
+  let heading = 0;
+  const points = [{ x: 0, y: 0 }];
+  for (let i = 0; i < legs.length - 1; i++) {
+    points.push(along(points.at(-1), heading, legs[i]));
+    heading += (angles[i] + angles[i+1]) / 2;
+  }
+  return points;
+}
+
+function checkedLegs(model, mirrors) {
+  const ring = model.trip === 'ring';
+  if (ring ? mirrors.length < 3 : mirrors[0]?.role !== 'start' || mirrors.at(-1)?.role !== 'end')
+    throw Error(ring ? 'Add at least three ring mirrors.' : 'Add both endpoint mirrors first.');
+  if (ring && (mirrors[0].z < 0 || mirrors.at(-1).z >= model.length))
+    throw Error('Keep each mirror inside the ring and leave a positive return leg.');
+  const legs = legLengths(model, mirrors);
+  if (legs.some((l) => !(l >= 1e-6)))
+    throw Error('Separate the mirrors and leave room for every leg.');
+  if (ring && 2 * Math.max(...legs) >= model.length)
+    throw Error('Shorten the longest ring leg to less than half the perimeter.');
+  return legs;
+}
+
+export function startLayout(model) {
+  const mirrors = stations(model);
+  const ring = model.trip === 'ring';
+  const legs = checkedLegs(model, mirrors);
+  const saved = model.layout;
+  if (Array.isArray(saved) && saved.length === mirrors.length &&
+      legs.every((l, i) => near(distance(saved[i], saved[(i+1) % saved.length]), l)))
+    return structuredClone(saved);
+  let points;
+  if (ring) {
+    // Respect the crossed branch of the four-mirror preset.
+    if (legs.length === 4 && near(legs[0], legs[2]) && near(legs[1], legs[3]) &&
+        legs[1] > legs[0] && mirrors.every((e) => near(Math.abs(e.angle), Math.acos(legs[0]/legs[1]) / (2*rad)))) {
+      const x = legs[0], y = Math.sqrt(legs[1] ** 2 - x ** 2);
+      points = [{ x: 0, y: 0 }, { x, y: 0 }, { x: 0, y }, { x, y }];
+    } else points = cyclicPolygon(legs);
+  } else {
+    points = [{ x: 0, y: 0 }];
+    let heading = 0;
+    for (const [i, length] of legs.entries()) {
+      // A zero-incidence interior fold would exactly retrace the previous leg.
+      if (i) heading += (i % 2 ? 1 : -1) * (180 - 2 * (Math.abs(mirrors[i].angle) || 45)) * rad;
+      points.push(along(points.at(-1), heading, length));
+    }
+  }
+  return points;
+}
+
+// The inward normal bisects directions to the previous and next centers.
+// A standing-wave endpoint sends the ray straight back along its last leg.
+export function reflectAt(points, i, ring) {
+  const p = points[i];
+  const before = points[i-1] ?? (ring ? points.at(-1) : points[1]);
+  const next = points[i+1] ?? (ring ? points[0] : before);
+  const back = direction(p, before);
+  const turn = wrap(direction(p, next) - back);
+  return { normal: back + turn / 2, angle: Math.abs(turn) / (2 * rad) };
+}
+
+// Check the central ray itself. Crossing empty space (e.g. a bow tie) is
+// allowed, but passing through another mirror center on the way is not.
+export function layoutError(points, mirrors, ring) {
+  const tol = 1e-6;
+  for (const [i, p] of points.entries()) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return 'Use finite mirror coordinates.';
+    if (points.some((q, j) => j < i && distance(p, q) < tol))
+      return 'Separate coincident mirrors in the 2D layout.';
+  }
+  for (const [i, p] of points.entries()) {
+    if (!ring && (i === 0 || i === points.length - 1)) continue;
+    const { angle } = reflectAt(points, i, ring);
+    const name = 'Mirror ' + (mirrors[i].index + 1);
+    if (angle >= 90 - tol) return name + ' is at grazing incidence. Move it off the straight beam line.';
+    if (angle <= tol) return name + ' sends the beam straight back. Move the fold off the incoming path.';
+  }
+  for (let i = 0; i < points.length - (ring ? 0 : 1); i++) {
+    const j = (i + 1) % points.length, a = points[i], b = points[j];
+    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
+    for (const [k, p] of points.entries()) {
+      if (i === k || j === k) continue;
+      const rx = p.x - a.x, ry = p.y - a.y;
+      const t = (rx * dx + ry * dy) / len;
+      if (t > 0 && t < len && Math.abs(rx * dy - ry * dx) < tol * len)
+        return `Mirror ${mirrors[k].index+1} blocks the leg from ${mirrors[i].index+1} to ${mirrors[j].index+1}. Move it in 2D.`;
+    }
+  }
+  return '';
+}
+
+// Keep as many mounts as possible in place on a spacing edit. A moved
+// vertex must lie on both circles centered at its two neighbors.
+function reshape(points, legs, ring) {
+  const n = points.length;
+  const changed = legs.flatMap((l,i) => near(distance(points[i],points[(i+1)%n]),l) ? [] : [i]);
+  if (!changed.length) return points;
+  if (!ring) {
+    const result = [points[0]];
+    for (const [i, l] of legs.entries())
+      result.push(along(result[i], direction(points[i], points[i+1]), l));
+    return result;
+  }
+  let best, least = Infinity;
+  for (const i of [changed[0], (changed[0]+1)%n]) {
+    const prev = (i+n-1)%n, next = (i+1)%n;
+    if (changed.some((j) => j !== i && j !== prev)) continue;
+    const a = points[prev], b = points[next], d = distance(a,b);
+    if (!d) continue;
+    const x = (legs[prev]**2 - legs[i]**2 + d**2)/(2*d);
+    const h = Math.sqrt(legs[prev]**2 - x**2);
+    if (!(h > 1e-6)) continue;
+    const base = along(a,direction(a,b),x);
+    for (const side of [-1,1]) {
+      const point = along(base,direction(a,b)+side*Math.PI/2,h);
+      if (distance(points[i],point) < least) {
+        least = distance(points[i],point);
+        best = points.map((p,j) => i === j ? point : p);
+      }
+    }
+  }
+  return best;
+}
+
+// Use the very same centers for the bench, the 2D editor and the optical
+// powers. Moving a lens, editing a radius or reopening a file never moves
+// a mount. Rebuilding a path leaves all 1D stations and lengths untouched.
+export function linkCavity(model, { keepAngles = false, refold = false } = {}) {
+  const mirrors = stations(model), ring = model.trip === 'ring';
+  let points;
+  const sameCount = model.layout?.length === mirrors.length;
+  if (keepAngles && sameCount) return model;
+  try {
+    if (sameCount) {
+      points = reshape(model.layout, checkedLegs(model, mirrors), ring);
+      // Avoid silently replacing a custom fold when a local move is
+      // impossible. The editor offers a new polygon for explicit review.
+      if (!points && !refold) return model;
+    }
+    if (!points) points = startLayout(model);
+  } catch {
+    // Keep an incomplete design editable. The check below reports why it
+    // cannot be folded and keeps the previous mount locations for recovery.
+    return model;
+  }
+  if (layoutError(points, mirrors, ring)) return { ...model, layout: points };
+  const next = { ...model, layout: points, elements: model.elements.slice() };
+  if (!ring && !sameCount && model.layout?.length === mirrors.filter((o) => !isStandingOnly(o)).length)
+    next.ringLayout = model.layout;
+  if (!keepAngles) for (const [i, { index }] of mirrors.entries()) {
+    const angle = reflectAt(points, i, ring).angle;
+    const optic = model.elements[index];
+    if (Math.abs(optic.angle-angle) > 1e-10)
+      next.elements[index] = { ...optic, angle };
+  }
+  return next;
+}
+
+export function checkGeometry(model) {
+  const mirrors = stations(model), ring = model.trip === 'ring';
+  let points;
+  try { points = startLayout(model); }
+  catch (err) { return { error: err.message }; }
+  const error = layoutError(points, mirrors, ring);
+  if (error) return { error, points };
+  if (model.layout?.length === mirrors.length && model.layout.some((p,i) => !near(distance(p,points[i]),0)))
+    return { error: 'The saved 2D positions disagree with the bench distances. Review the rebuilt path in 2D.', review: true };
+  for (const [i,m] of mirrors.entries()) {
+    const expected = reflectAt(points,i,ring).angle;
+    if (Math.abs(Math.abs(m.angle)-expected) > 1e-6) {
+      const why = !m.role && m.angle === 0 ? ' A 0° fold sends the beam back.' : '';
+      return { points, mismatch: true, error:
+        `Mirror ${m.index+1} has ${+m.angle.toFixed(7)}° incidence. The 2D path requires ${+expected.toFixed(7)}°.${why}` };
+    }
+  }
+  return { points, error: '' };
+}
+
 const identity = [1, 0, 0, 1];
 function multiply([a, b, c, d], [e, f, g, h]) {
   return [a * e + b * g, a * f + b * h, c * e + d * g, c * f + d * h];
@@ -246,7 +504,7 @@ function transform([x, y], [a, b, c, d]) {
 function path(model) {
   const elements = [...model.elements].sort(pathOrder);
   const steps = [];
-  let error = '',
+  let error = '', opticalError = '',
     z = 0;
   const drift = (length, n = 1, medium) => {
     if (length > 0) steps.push({ length, n, medium, T: [1, length / n, 0, 1], S: [1, length / n, 0, 1] });
@@ -254,7 +512,7 @@ function path(model) {
   for (const e of elements) {
     const plate = isCavityPlate(e) ? cavityPlate(e, model.wavelength) : null;
     if (plate?.error) {
-      error = `${cavityTypes[e.type]} at ${e.z} mm. ${plate.error}`;
+      opticalError = error = `${cavityTypes[e.type]} at ${e.z} mm. ${plate.error}`;
       break;
     }
     if (e.z < z || e.z > model.length || e.z + (plate?.length ?? 0) > model.length) {
@@ -317,6 +575,8 @@ function path(model) {
     error = 'Increase the ring perimeter or move the last optic inward to leave room for the return leg.';
   if (!error && model.trip === 'ring' && elements.filter(isCavityMirror).length < 3)
     error = 'Add at least three steering mirrors for a folded ring and include its return leg in the perimeter.';
+  // A full unfolded matrix can exist even if no polygon closes in 2D.
+  const traceAvailable = !error;
   if (!error && model.trip === 'ring') {
     const folds = elements.filter(isCavityMirror);
     const legs = folds.map((e, i) => (i ? e.z - folds[i - 1].z : model.length + e.z - folds.at(-1).z));
@@ -324,15 +584,17 @@ function path(model) {
       error =
         'Separate the ring mirrors and shorten the longest leg to less than half the perimeter to allow a closed fold.';
   }
-  return { steps, error, forwardCount };
+  return { steps, error, opticalError, traceAvailable, forwardCount };
 }
 function beam(x, y, n, lambda) {
   return { w: 1000 * Math.sqrt((lambda * (x * x + y * y)) / (Math.PI * y)), curvature: x / (n * (x * x + y * y)) };
 }
-export function solveCavity(model, sample = true, probeZ = NaN, { benchOnly = false } = {}) {
-  const { steps, error, forwardCount } = path(model);
+export function solveCavity(model, sample = true, probeZ = NaN, { benchOnly = false, checkLayout = sample || !!model.layout } = {}) {
+  const { steps, error, opticalError, traceAvailable, forwardCount } = path(model);
   const displayCount = benchOnly ? forwardCount : steps.length;
-  const result = { error, axes: {}, length: steps.reduce((s, p) => s + (p.length || 0), 0) };
+  const geometry = checkLayout ? checkGeometry(model) : null;
+  if (geometry && error && !opticalError) geometry.error = error;
+  const result = { error, opticalError, traceAvailable, geometry, axes: {}, length: steps.reduce((s, p) => s + (p.length || 0), 0) };
   const mediaByStep = new Map();
   if (sample) {
     result.regions = [];
@@ -353,7 +615,8 @@ export function solveCavity(model, sample = true, probeZ = NaN, { benchOnly = fa
   for (const axis of ['T', 'S']) {
     const [a, b, c, d] = steps.reduce((m, p) => multiply(p[axis], m), identity);
     const trace = (a + d) / 2;
-    const stable = !error && Math.abs(trace) < 1 - 1e-12 && c !== 0;
+    const matrixStable = traceAvailable && Math.abs(trace) < 1 - 1e-12 && c !== 0;
+    const stable = !error && matrixStable && !(model.layout && geometry?.error);
     let [x, y] = stable
       ? [(a - d) / (2 * c), Math.sqrt(1 - trace * trace) / Math.abs(c)]
       : [0, (Math.PI * (model.seed / 1000) ** 2) / lambda];
@@ -398,7 +661,7 @@ export function solveCavity(model, sample = true, probeZ = NaN, { benchOnly = fa
       Math.abs(waists[0].w - waists.at(-1).w) < 1e-8
     )
       waists.pop();
-    result.axes[axis] = { trace, stable, samples, waists, probe, start, end: [x, y] };
+    result.axes[axis] = { trace, stable, matrixStable, samples, waists, probe, start, end: [x, y] };
   }
   return result;
 }
@@ -421,7 +684,8 @@ export function moveOptics(model, changes) {
       if (isCavityPlate(e) && e.z + cavityPlate(e, model.wavelength).length > length) return null;
     }
   }
-  return { ...model, elements, length };
+  const trial = { ...model, elements, length };
+  return model.layout && [...changes.keys()].some((i) => isCavityMirror(elements[i])) ? linkCavity(trial) : trial;
 }
 
 const designSolve = (model) => solveCavity(model, false, NaN, { benchOnly: true });
@@ -823,7 +1087,7 @@ export function referenceCavity(model) {
        { ...cavityOptic('mirror', length), role: 'end', radius: 2 * length }]
     : [{ ...cavityOptic('mirror', 0), radius: 2 * length, angle: 30 },
        cavityOptic('flat', length / 3), cavityOptic('flat', 2 * length / 3)];
-  const trial = { ...model, elements };
+  const trial = linkCavity({ trip: model.trip, seed: model.seed, wavelength: model.wavelength, length, elements });
   return Number.isFinite(2 * length) && margin(designSolve(trial)) > 0 ? trial : null;
 }
 

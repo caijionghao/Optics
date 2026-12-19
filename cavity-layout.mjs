@@ -1,98 +1,12 @@
 import { createCavityBench } from './cavity-bench.mjs';
-import { isCavityMirror, isCavityPlate, cavityPlate, solveCavity, readCavity } from './cavity.mjs';
+import { isCavityMirror, isCavityPlate, cavityPlate, solveCavity, readCavity, stations, legLengths, startLayout, reflectAt, layoutError } from './cavity.mjs';
+
+export { startLayout, reflectAt } from './cavity.mjs';
 
 const rad = Math.PI / 180;
 const distance = (a, b) => Math.hypot(b.x - a.x, b.y - a.y);
 const direction = (a, b) => Math.atan2(b.y - a.y, b.x - a.x);
 const along = (p, a, r) => ({ x: p.x + r * Math.cos(a), y: p.y + r * Math.sin(a) });
-const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
-const near = (a, b) => Math.abs(a - b) < 1e-7 * Math.max(1, Math.abs(b));
-
-function stations(model) {
-  return model.elements.map((e, index) => ({ ...e, index })).filter(isCavityMirror).sort((a, b) => a.z - b.z);
-}
-
-function legLengths(model, mirrors) {
-  const legs = mirrors.slice(1).map((e, i) => e.z - mirrors[i].z);
-  if (model.trip === 'ring') legs.push(model.length - mirrors.at(-1).z + mirrors[0].z);
-  return legs;
-}
-
-// One possible closed polygon for prescribed leg lengths. The longest side
-// subtends the major arc when the circumcenter is outside the polygon.
-function cyclicPolygon(legs) {
-  const longest = Math.max(...legs);
-  const index = legs.indexOf(longest);
-  if (2 * longest >= legs.reduce((s, l) => s + l, 0))
-    throw Error('Shorten the longest ring leg to less than half the perimeter.');
-  const arcs = (diameter) => legs.map((l) => 2 * Math.asin(l / diameter));
-  const sum = (values) => values.reduce((s, a) => s + a, 0);
-  const major = sum(arcs(longest)) < 2 * Math.PI;
-  const residual = (d) => {
-    const angles = arcs(d);
-    return major ? 2 * angles[index] - sum(angles) : sum(angles) - 2 * Math.PI;
-  };
-  let lo = longest, hi = 2 * longest;
-  while (residual(hi) > 0 && hi < 1e9 * longest) hi *= 2;
-  for (let i = 0; i < 64; i++) {
-    const mid = (lo + hi) / 2;
-    if (residual(mid) > 0) lo = mid;
-    else hi = mid;
-  }
-  const angles = arcs(hi);
-  if (major) angles[index] = 2 * Math.PI - angles[index];
-  let heading = 0;
-  const points = [{ x: 0, y: 0 }];
-  for (let i = 0; i < legs.length - 1; i++) {
-    points.push(along(points.at(-1), heading, legs[i]));
-    heading += (angles[i] + angles[i+1]) / 2;
-  }
-  return points;
-}
-
-export function startLayout(model) {
-  const mirrors = stations(model);
-  const ring = model.trip === 'ring';
-  if (ring ? mirrors.length < 3 : mirrors[0]?.role !== 'start' || mirrors.at(-1)?.role !== 'end')
-    throw Error(ring ? 'Add at least three ring mirrors.' : 'Add both endpoint mirrors first.');
-  const legs = legLengths(model, mirrors);
-  if (legs.some((l) => l < 1e-6) || (ring && mirrors.at(-1).z >= model.length))
-    throw Error('Separate the mirrors and leave room for every leg.');
-  const saved = model.layout;
-  if (Array.isArray(saved) && saved.length === mirrors.length &&
-      legs.every((l, i) => near(distance(saved[i], saved[(i+1) % saved.length]), l)))
-    return structuredClone(saved);
-  let points;
-  if (ring) {
-    // Respect the crossed branch of the four-mirror preset.
-    if (legs.length === 4 && near(legs[0], legs[2]) && near(legs[1], legs[3]) &&
-        legs[1] > legs[0] && mirrors.every((e) => near(Math.abs(e.angle), Math.acos(legs[0]/legs[1]) / (2*rad)))) {
-      const x = legs[0], y = Math.sqrt(legs[1] ** 2 - x ** 2);
-      points = [{ x: 0, y: 0 }, { x, y: 0 }, { x: 0, y }, { x, y }];
-    } else points = cyclicPolygon(legs);
-  } else {
-    points = [{ x: 0, y: 0 }];
-    let heading = 0;
-    for (const [i, length] of legs.entries()) {
-      // A zero-incidence interior fold would exactly retrace the previous leg.
-      if (i) heading += (i % 2 ? 1 : -1) * (180 - 2 * (mirrors[i].angle || 45)) * rad;
-      points.push(along(points.at(-1), heading, length));
-    }
-  }
-  return points;
-}
-
-// The inward normal bisects directions to the previous and next centers.
-// A standing-wave endpoint sends the ray straight back along its last leg.
-export function reflectAt(points, i, ring) {
-  const p = points[i];
-  const before = points[i-1] ?? (ring ? points.at(-1) : points[1]);
-  const next = points[i+1] ?? (ring ? points[0] : before);
-  const back = direction(p, before);
-  const turn = wrap(direction(p, next) - back);
-  return { normal: back + turn / 2, angle: Math.abs(turn) / (2 * rad) };
-}
-
 export function evaluateLayout(model, points) {
   const mirrors = stations(model);
   const ring = model.trip === 'ring';
@@ -103,10 +17,11 @@ export function evaluateLayout(model, points) {
   const legs = legLengths(model, mirrors);
   const lengths = legs.map((_, i) => distance(points[i], points[(i+1) % points.length]));
   const result = { path, lengths };
-  if (points.some((p, i) => points.slice(i+1).some((q) => distance(p, q) < 1e-6)))
-    return { ...result, error: 'Separate coincident mirrors.' };
-  if (path.some((p) => p.angle >= 89.999999))
-    return { ...result, error: 'Move the grazing mirror away from the straight beam line.' };
+  const error = layoutError(points, mirrors, ring);
+  // Coincident centers and grazing rays have no well-defined optical power.
+  // Other geometric failures can still have a useful unfolded matrix.
+  if (error && (lengths.some((l) => l < 1e-6) || path.some((p) => p.angle >= 89.999999)))
+    return { ...result, error };
 
   const length = lengths.reduce((s, l) => s + l, 0);
   // The coordinate origin may sit partway along the ring return leg.
@@ -133,11 +48,47 @@ export function evaluateLayout(model, points) {
   }
   const trial = readCavity({ ...model, elements, length, layout: points.map(({ x, y }) => ({ x, y })) });
   const solution = solveCavity(trial, true, NaN, { benchOnly: true });
-  return { ...result, trial, solution, error: solution.error };
+  return { ...result, trial, solution, error: error || solution.geometry.error || solution.error };
 }
 
 const fmt = (v) => Number(v.toFixed(4));
-const label = (v) => Number(v.toPrecision(5));
+
+// Keep the same two independent readouts on the bench, in design previews
+// and while dragging in 2D. Only the first check governs path acceptance.
+export function cavityChecks(solution, geometryError = solution?.geometry?.error) {
+  const row = (key, state, title, detail) => {
+    const shape = {
+      error: '<path d="M7 2h10l5 5v10l-5 5H7l-5-5V7Z M9 9l6 6m0-6-6 6"/>',
+      warning: '<path d="M12 2 1 21h22Z M12 9v5m0 3v.2"/>',
+      neutral: '<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/>',
+      ok: '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
+    }[state];
+    return `<div class="c-check c-${state}" data-check="${key}">
+      <svg viewBox="0 0 24 24" aria-hidden="true">${shape}</svg>
+      <div><strong>${title}</strong> ${detail}</div></div>`;
+  };
+  const geometry = geometryError ? row('geometry', 'error', 'Geometry error', geometryError)
+    : row('geometry', 'ok', 'Geometry', '2D path and bench agree.');
+  if (!solution?.traceAvailable)
+    return geometry + row('stability', 'neutral', 'Stability', 'Not evaluated. ' +
+      (solution?.opticalError || 'A complete round trip is required.'));
+  const axes = ['T','S'];
+  const failed = axes.filter((a) => !solution.axes[a].matrixStable);
+  const traces = axes.map((a) => {
+    const trace = solution.axes[a].trace;
+    // Keep near-boundary values on the right side of ±1 when rounding.
+    const rounded = Number(trace.toPrecision(6));
+    return a + ' ' + (Math.abs(rounded) === 1 ? trace : rounded);
+  }).join(' · ');
+  const state = failed.length ? 'warning' : geometryError ? 'neutral' : 'ok';
+  const title = failed.length ? 'Stability warning' : 'Stability';
+  const axisLabel = failed.length === 2 ? 'T and S' : failed[0] === 'T' ? 'T (tangential)' : 'S (sagittal)';
+  const status = failed.length ? 'Unstable on ' + axisLabel + '.'
+    : geometryError ? 'Both axes inside the stable band.' : 'Stable on both axes.';
+  return geometry + row('stability', state, title,
+    (geometryError ? '1D only · ' : '') + status + ' <span>Half traces · ' + traces + '</span>' +
+    (failed.length ? ' Adjust spacing or curvature to bring both strictly between −1 and +1.' : ''));
+}
 function frame(points, width, height) {
   const x = points.map((p) => p.x), y = points.map((p) => p.y);
   const midX = (Math.max(...x) + Math.min(...x)) / 2;
@@ -218,17 +169,17 @@ export function openLayout(model, selected, apply, opticsList) {
     <span class="field-box"><input type="number" step="any" required data-axis="${key}"><span class="field-unit">${unit}</span></span></label>`;
   dialog.innerHTML = `<div class="panel-header"><h2>2D cavity layout</h2>${button('reset','Reset layout')}</div>
     <div class="xy-body">
-    <p class="help">Drag mirror centers or edit X and Y. The beam passes through each mirror center in bench order. Incidence angles update automatically.</p>
+    <p class="help">Drag mirrors or edit X and Y to update distances and incidence angles. Fix red geometry errors before applying. With a yellow stability warning, you can apply the layout and tune the optics on the bench.</p>
     <svg class="xy-canvas" role="group" aria-label="Mirror positions and centered beam path"></svg>
-    <div class="xy-info"><strong data-status role="status"></strong></div>
+    <div class="c-checks" data-status role="status" aria-atomic="true"></div>
     <div class="xy-inputs"><label class="field"><span class="field-label">Mirror</span><span class="field-box"><select>
     ${stations(model).map((e,i) => `<option value="${i}">${e.index+1}${e.role === 'start' ? ' · Start' : e.role === 'end' ? ' · End' : ''}</option>`).join('')}</select></span></label>
     ${field('x','X','mm')}${field('y','Y','mm')}</div>
     <div class="xy-readout"></div>
-    <details class="xy-preview"><summary>1D bench and optic spacing</summary>
+    <details class="xy-preview"><summary>Live 1D bench and optic spacing</summary>
       <div class="xy-unfolded" inert></div><div class="optic-list cavity-list-panel"></div>
     </details>
-    <p class="help">The band shows the enlarged tangential beam. Other optics follow their leg proportionally. Applying clears travel bounds.</p>
+    <p class="help">The band shows the enlarged tangential beam. Other optics follow their leg proportionally. Check aperture and mount clearance separately. Applying updates bench positions and angles and clears travel bounds.</p>
     </div><div class="xy-actions">${button('cancel','Cancel')}<button class="button primary" data-xy="apply">Apply layout</button></div>`;
   document.body.append(dialog);
   const get = (s) => dialog.querySelector(s);
@@ -262,20 +213,23 @@ export function openLayout(model, selected, apply, opticsList) {
       input.setCustomValidity('');
       input.value = fmt(points[active][input.dataset.axis]);
     }
-    const axes = result.solution?.axes;
-    const stable = axes?.T.stable && axes?.S.stable;
-    const status = get('[data-status]');
-    status.textContent = result.error || (stable ? 'Stable on both axes' : 'Unstable on ' +
-      ['T','S'].filter((a) => !axes[a].stable).join(' and '));
-    status.classList.toggle('xy-warning', !!result.error || !stable);
+    const geometryError = result.solution?.opticalError ? result.solution.geometry.error : result.error;
+    svg.setAttribute('data-invalid', String(!!geometryError));
+    get('[data-status]').innerHTML = cavityChecks(result.solution, geometryError);
     save.disabled = !!result.error;
     const details = [`Mirror ${m.index+1} incidence ${fmt(m.angle)}°`];
-    if (!result.error) details.push(`Half traces T ${label(axes.T.trace)} · S ${label(axes.S.trace)}`);
+    if (result.trial) details.push(`${model.trip === 'ring' ? 'Perimeter' : 'One-way length'} ${fmt(result.trial.length)} mm`);
     get('.xy-readout').textContent = details.join('   /   ');
   }
   select.addEventListener('change', () => { active = select.selectedIndex; draw(); });
   for (const input of fields) {
-    input.addEventListener('input', () => { input.setCustomValidity(''); save.disabled = true; });
+    input.addEventListener('input', () => {
+      input.setCustomValidity('');
+      save.disabled = true;
+      const valid = Number.isFinite(input.valueAsNumber) && Math.abs(input.valueAsNumber) <= 1e9;
+      get('[data-status]').innerHTML = valid ? 'Press Enter to update the path and stability.'
+        : cavityChecks(null, 'Enter a finite coordinate within ±10⁹ mm.');
+    });
     input.addEventListener('change', () => {
       const key = input.dataset.axis, v = input.valueAsNumber;
       if (!Number.isFinite(v) || Math.abs(v) > 1e9) {

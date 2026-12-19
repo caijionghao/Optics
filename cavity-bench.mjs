@@ -87,10 +87,11 @@ export function createCavityBench({ onSelect, onMove, onMoveEnd }) {
               ? `<rect class="cavity-bench-range" x="${x(Math.max(domain[0], Math.min(domain[1], bounds.min)))}" y="100" width="${Math.max(0, x(Math.min(domain[1], bounds.max)) - x(Math.max(domain[0], bounds.min)))}" height="10"/>`
               : '';
           const label = optic.role ? `<rect class="cavity-end-label" x="-25" y="-73" width="50" height="21" rx="6"/>
-            <text class="cavity-end-name" y="-58">${optic.role === 'start' ? 'Start' : 'End'}</text>` : '';
+            <text class="cavity-end-name" y="-58">${optic.role === 'start' ? 'Start' : 'End'}</text>
+            <path class="c-endpoint-back" transform="scale(${mirrorSide},1)" d="M-5 -17l-5 -4M-5 -6l-5 -4M-5 5l-5 -4M-5 16l-5 -4M-5 26l-5 -4"/>` : '';
           return `${band}<g class="cavity-bench-optic" data-cbench="${index}" tabindex="0" role="button"
           ${optic.role ? `data-endpoint="${optic.role}"` : ''}
-          aria-pressed="${selected === index}" aria-label="${opticName(optic)}, ${fmt(optic.z)} mm" transform="translate(${position},${axisY})">
+          aria-pressed="${selected === index}" aria-label="${index + 1} · ${opticName(optic)}, ${fmt(optic.z)} mm" transform="translate(${position},${axisY})">
           <title>${index + 1} · ${opticName(optic)} · ${fmt(optic.z)} mm</title>
           <rect class="cavity-bench-hit" x="-14" y="-49" width="${28 + length}" height="83" rx="6"/>
           ${label}${shape}<text x="0" y="-38">${index + 1}</text>

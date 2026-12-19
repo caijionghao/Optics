@@ -110,4 +110,43 @@ test('2D layout round trips retain only the ring vertices when returning to ring
   const back = changeCavityTrip(result.trial, 'ring');
   assert.equal(back.layout.length, ring.elements.length);
   assert.equal(solveCavity(back, false).error, '');
+  assert.deepEqual(changeCavityTrip(reopen(back), 'standing').layout, result.trial.layout);
+});
+
+test('an older end mirror does not block the ring return when a lens was added last', () => {
+  const original = ringPreset(defaultCavity(), 'bowtie');
+  original.trip = 'standing';
+  original.elements[0].role = 'start';
+  original.elements.push({ ...cavityOptic('mirror', original.length), role: 'end', radius: 950 });
+  original.elements.push(cavityOptic('lens', 700));
+  checkEnds(original);
+  const ring = reopen(changeCavityTrip(original, 'ring'));
+  assert.equal(solveCavity(ring).error, '');
+  assert.ok(ring.elements.every((o) => !o.role && o.z < ring.length));
+  assert.equal(ring.elements.at(-1).z, 700);
+  assert.equal(returnLeg(ring).last, 3);
+  assert.deepEqual(changeCavityTrip(ring, 'standing'), original);
+});
+
+test('optics inserted after temporary mirrors retain their numbers, even across save and open', () => {
+  const ring = ringPreset(defaultCavity(), 'triangle');
+  ring.elements[0].z = 14;
+  const standing = changeCavityTrip(ring, 'standing');
+  standing.elements.push(cavityOptic('lens', 440));
+  const back = reopen(changeCavityTrip(standing, 'ring'));
+  assert.equal(back.elements.length, 4);
+  assert.equal(solveCavity(back).error, '');
+  assert.deepEqual(changeCavityTrip(back, 'standing'), standing);
+});
+
+test('the start stays fixed while moving the end sets the length and protects the last plate', () => {
+  const ring = ringPreset(defaultCavity(), 'triangle');
+  ring.elements.push(cavityOptic('crystal', 440));
+  const standing = changeCavityTrip(ring, 'standing');
+  const index = (role) => standing.elements.findIndex((e) => e.role === role);
+  assert.equal(moveOptics(standing, new Map([[index('start'), 5]])), null);
+  assert.equal(moveOptics(standing, new Map([[index('end'), 450]])), null);
+  const longer = moveOptics(standing, new Map([[index('end'), 510]]));
+  assert.equal(longer.length, 510);
+  checkEnds(longer);
 });
